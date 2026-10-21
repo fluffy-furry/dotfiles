@@ -146,60 +146,34 @@ starship::write_catppuccin_config() {
         config_mode="0644"
     fi
 
-    common::step "Generating the Catppuccin Powerline preset without time..."
+    common::step "Generating the Catppuccin Frappé preset with rounded separators..."
     common::exec_as_target \
         "$STARSHIP_BIN" preset catppuccin-powerline --force -o "$TEMP_PRESET"
 
     if ! awk -v marker="$CONFIG_MARKER" '
         BEGIN {
             print marker
-            separator = "^[[:space:]]*\\[\\]\\(fg:sapphire bg:lavender\\)\\\\[[:space:]]*$"
-            time_line = "^[[:space:]]*\\$time\\\\[[:space:]]*$"
-            trailing_separator = "^[[:space:]]*\\[ \\]\\(fg:lavender\\)\\\\[[:space:]]*$"
-            time_header = "^[[:space:]]*\\[time\\][[:space:]]*$"
-            section_header = "^[[:space:]]*\\["
         }
-        $0 ~ separator {
-            replacement = $0
-            if ((getline next_line) <= 0 || next_line !~ time_line ||
-                (getline end_line) <= 0 || end_line !~ trailing_separator) {
-                exit 1
-            }
-            sub(/\[\]\(fg:sapphire bg:lavender\)/, "[ ](fg:sapphire)", replacement)
-            print replacement
-            format_removed = 1
+        /^palette[[:space:]]*=/ {
+            print "palette = \047catppuccin_frappe\047"
+            palette_count++
             next
         }
-        $0 ~ time_header {
-            while ((getline next_line) > 0) {
-                if (next_line ~ section_header) {
-                    print next_line
-                    break
-                }
-            }
-            if (next_line !~ section_header) {
-                exit 1
-            }
-            time_removed = 1
-            next
+        {
+            gsub(/\[\]/, "[]")
+            print
         }
-        { print }
         END {
-            if (!format_removed || !time_removed) {
+            if (palette_count != 1) {
                 exit 1
             }
         }
     ' "$TEMP_PRESET" > "$TEMP_CONFIG"; then
-        common::die "The installed Catppuccin preset changed; could not safely remove its time module."
-    fi
-
-    if grep -Fq '$time' "$TEMP_CONFIG" ||
-        grep -Eq '^[[:space:]]*\[time\][[:space:]]*$' "$TEMP_CONFIG"; then
-        common::die "The generated Starship config still contains the time module."
+        common::die "The installed Catppuccin preset changed; could not select its Frappé palette."
     fi
 
     common::exec_as_target install -m "$config_mode" -- "$TEMP_CONFIG" "$STARSHIP_CONFIG"
-    common::detail "Installed Catppuccin Powerline config without time: $STARSHIP_CONFIG"
+    common::detail "Installed Catppuccin Frappé config with rounded separators: $STARSHIP_CONFIG"
 }
 
 starship::configure_zsh() {
@@ -275,7 +249,7 @@ main() {
 
     common::step 'Caveats'
     common::detail 'Start Zsh with: exec zsh'
-    common::summary 'Starship configured with Catppuccin Powerline'
+    common::summary 'Starship configured with Catppuccin Frappé and rounded separators'
 }
 
 main "$@"
