@@ -2,129 +2,226 @@
 
 set -euo pipefail
 
-RED="\033[1;31m"
-YELLOW="\033[1;33m"
-GREEN="\033[1;32m"
-CYAN="\033[1;36m"
-RESET="\033[0m"
+ida::message() {
+    local prefix="$1" style="$2" message="$3"
 
-info()    { echo -e "${CYAN}[INFO]${RESET} $*"; }
-warn()    { echo -e "${YELLOW}[WARN]${RESET} $*"; }
-error()   { echo -e "${RED}[ERROR]${RESET} $*" >&2; exit 1; }
-success() { echo -e "${GREEN}[SUCCESS]${RESET} $*"; }
-
-DEFAULT_PYVER="3.13.8"
-PYVER=""
-VERBOSE=false
-
-while [[ $# -gt 0 ]]; do
-  case "$1" in
-    --verbose|-v)
-      VERBOSE=true
-      shift
-      ;;
-    --help|-h)
-      echo "Usage: $0 [--verbose|-v] [PYVER]"
-      echo "Example: $0 --verbose 3.13.8"
-      exit 0
-      ;;
-    -*)
-      warn "Unknown option: $1 (ignoring)"
-      shift
-      ;;
-    *)
-      # first non-option argument is PYVER
-      if [[ -z "$PYVER" ]]; then
-        PYVER="$1"
-      else
-        warn "Extra argument: $1 (ignoring)"
-      fi
-      shift
-      ;;
-  esac
-done
-
-PYVER="${PYVER:-$DEFAULT_PYVER}"
-
-export PYTHON_CONFIGURE_OPTS="--enable-framework --enable-optimizations --with-lto"
-export PYTHON_CFLAGS="-march=native -mtune=native"
-
-command -v pyenv >/dev/null 2>&1 || error "pyenv not found."
-
-info "Searching for IDA app bundles in /Applications..."
-ida_candidates=()
-while IFS= read -r line; do
-  ida_candidates+=("$line")
-done < <(printf "%s\n" /Applications/*IDA*.app /Applications/*ida*.app 2>/dev/null | sed '/\/Applications\/\*IDA\*/d' || true)
-
-tmp=()
-for p in "${ida_candidates[@]:-}"; do
-  [[ -d "$p" ]] && tmp+=("$p")
-done
-ida_candidates=("${tmp[@]}")
-
-if [ ${#ida_candidates[@]} -eq 0 ]; then
-  while IFS= read -r -d $'\0' d; do
-    ida_candidates+=("$d")
-  done < <(find /Applications -maxdepth 3 -type d -name "*IDA*.app" -print0 2>/dev/null || true)
-fi
-
-[ ${#ida_candidates[@]} -gt 0 ] || error "No IDA app bundles found under /Applications."
-
-best=""
-best_ver=""
-
-for p in "${ida_candidates[@]}"; do
-  name="$(basename "$p")"
-  ver="$(echo "$name" | grep -oE '[0-9]+(\.[0-9]+)+' || true)"
-  if [[ -n "$ver" ]]; then
-    if [[ -z "$best_ver" || "$(printf "%s\n%s\n" "$ver" "$best_ver" | sort -V | tail -n1)" == "$ver" ]]; then
-      best="$p"
-      best_ver="$ver"
+    if [[ -z "${NO_COLOR+x}" && -z "${DOTFILES_NO_COLOR:-}" ]] &&
+        [[ -n "${DOTFILES_COLOR:-}" || ( -t 1 && "${TERM:-dumb}" != dumb ) ]]; then
+        printf '\033[%sm%s\033[0m %s\n' "$style" "$prefix" "$message"
+    else
+        printf '%s %s\n' "$prefix" "$message"
     fi
-  fi
-done
-
-if [[ -z "$best" ]]; then
-  info "No numeric version found — picking most recent by modification time."
-  newest=""
-  newest_mtime=0
-  for p in "${ida_candidates[@]}"; do
-    mtime="$(stat -f %m "$p" 2>/dev/null || stat -c %Y "$p" 2>/dev/null || echo 0)"
-    (( mtime > newest_mtime )) && { newest_mtime=$mtime; newest="$p"; }
-  done
-  best="$newest"
-fi
-
-IDA_APP="$best"
-IDA_SWITCH="$IDA_APP/Contents/MacOS/idapyswitch"
-
-info "Detected IDA: ${GREEN}$IDA_APP${RESET}"
-[ -x "$IDA_SWITCH" ] || error "idapyswitch not found or not executable at $IDA_SWITCH"
-
-if pyenv versions --bare | grep -qx "$PYVER"; then
-  warn "Existing pyenv version $PYVER found — removing for clean rebuild."
-  pyenv uninstall -f "$PYVER"
-fi
-
-info "Building python $PYVER..."
-[ "$VERBOSE" = true ] && pyenv install --verbose "$PYVER" || pyenv install "$PYVER"
-
-PYENV_PFX="$(pyenv prefix "$PYVER")"
-shopt -s nullglob
-LIBPY=("$PYENV_PFX"/lib/libpython${PYVER%.*}*.dylib); LIBPY="${LIBPY[0]:-}"
-shopt -u nullglob
-
-info "Build complete: $PYENV_PFX"
-if [ -z "$LIBPY" ] || [ ! -f "$LIBPY" ]; then
-  error "libpython dylib not found at $PYENV_PFX/lib/libpython${PYVER%.*}*.dylib"
-fi
-
-info "Switching IDA python version..."
-"$IDA_SWITCH" --force-path "$LIBPY" || {
-  warn "idapyswitch failed. Try manually:"
-  echo "  \"$IDA_SWITCH\" --force-path \"$LIBPY\""
-  error "Registration failed."
 }
 
-success "IDA successfully registered with Python $PYVER."
+ida::step() { ida::message '==>' '1;36' "$*"; }
+ida::detail() { printf '    %s\n' "$*"; }
+ida::field() { printf '    %-11s  %s\n' "$1" "$2"; }
+ida::warn() { ida::message 'warning:' '1;33' "$*" >&2; }
+ida::die() { ida::message 'error:' '1;31' "$*" >&2; exit 1; }
+
+ida::usage() {
+    printf '%s\n' \
+        'Usage: ./ida_pyenv.sh [options] [version]' \
+        '' \
+        'Build or reuse an IDA-specific Python on macOS (default: 3.13.8).' \
+        '' \
+        'Options:' \
+        '  -v, --verbose       show Python build output' \
+        '      --ida-dir PATH  use a specific IDA application bundle' \
+        '      --yes           apply without confirmation' \
+        '  -h, --help          show this help' \
+        '' \
+        '    Supply a full Python 3 version, such as 3.13.8.' \
+        '    Other pyenv versions are never removed.'
+}
+
+ida::find_app() (
+    local requested="$1" app selected=''
+
+    if [[ -n "$requested" ]]; then
+        app="$(cd -P -- "$requested" 2>/dev/null && pwd -P)" ||
+            ida::die "IDA application bundle not found: $requested"
+        [[ -f "$app/Contents/MacOS/idapyswitch" && -x "$app/Contents/MacOS/idapyswitch" ]] ||
+            ida::die "No executable idapyswitch in $app. Pass the .app directory to --ida-dir."
+        printf '%s\n' "$app"
+        return
+    fi
+
+    shopt -s nullglob nocaseglob
+    local count=0
+    local -a candidates=()
+    for app in /Applications/*ida*.app /Applications/*/*ida*.app /Applications/*/*/*ida*.app; do
+        [[ -f "$app/Contents/MacOS/idapyswitch" && -x "$app/Contents/MacOS/idapyswitch" ]] || continue
+        selected="$app"
+        candidates[count]="$app"
+        count=$((count + 1))
+    done
+    case "$count" in
+        0) ida::die 'No usable IDA application found under /Applications. Use --ida-dir.' ;;
+        1) printf '%s\n' "$selected" ;;
+        *)
+            ida::step 'Multiple IDA applications found' >&2
+            for app in "${candidates[@]}"; do ida::detail "$app" >&2; done
+            ida::die 'Use --ida-dir to select a bundle.'
+        ;;
+    esac
+)
+
+ida::find_library() {
+    local prefix="$1" version="$2" python="$1/bin/python${2%.*}"
+    [[ -x "$python" ]] || return 1
+
+    "$python" -I - "$prefix" "$version" <<'PYTHON'
+import os
+import sys
+import sysconfig
+
+root = os.path.realpath(sys.argv[1])
+if not os.path.realpath(sys.executable).startswith(root + os.sep):
+    sys.exit('Python resolves outside the IDA-specific installation.')
+
+version = '.'.join(str(part) for part in sys.version_info[:3])
+if version != sys.argv[2]:
+    sys.exit('Expected Python {}, found {}.'.format(sys.argv[2], version))
+
+abi = '.'.join(version.split('.')[:2])
+framework = sysconfig.get_config_var('PYTHONFRAMEWORK') or 'Python'
+lib_dir = sysconfig.get_config_var('LIBDIR') or os.path.join(root, 'lib')
+lib_name = sysconfig.get_config_var('LDLIBRARY') or ''
+paths = [
+    os.path.join(root, 'lib', 'libpython' + abi + '.dylib'),
+    os.path.join(root, framework + '.framework', 'Versions', abi, framework),
+    os.path.join(sys.prefix, framework),
+]
+if lib_name.endswith('.dylib'):
+    paths.append(os.path.join(lib_dir, lib_name))
+
+for path in paths:
+    resolved = os.path.realpath(path)
+    if resolved.startswith(root + os.sep) and os.path.isfile(resolved):
+        print(resolved)
+        break
+else:
+    sys.exit('No Python framework or dylib found inside the IDA-specific installation.')
+PYTHON
+}
+
+ida::confirm() {
+    local answer
+
+    [[ -t 0 && -t 2 ]] || ida::die 'Confirmation needs terminal stdin and stderr. Use --yes to skip it.'
+    while true; do
+        if ! IFS= read -r -p '    Apply changes? [y/N] ' answer; then
+            printf '\n' >&2
+            ida::die 'Input ended before confirmation; no changes were applied.'
+        fi
+        case "$answer" in
+            [yY]|[yY][eE][sS]) return 0 ;;
+            ''|[nN]|[nN][oO]) return 1 ;;
+            *) ida::warn 'Enter y or n.' ;;
+        esac
+    done
+}
+
+ida::build() (
+    prefix="$1" version="$2" name="$3" verbose="$4"
+    lock="${prefix%/*}/.$name.dotfiles-build"
+    mkdir -p -- "${prefix%/*}"
+    mkdir -m 700 -- "$lock" || ida::die "Could not lock the IDA build: $lock"
+    trap 'rmdir -- "$lock" || true' EXIT
+    trap 'exit 129' HUP
+    trap 'exit 130' INT
+    trap 'exit 143' TERM
+
+    [[ ! -e "$prefix" && ! -L "$prefix" ]] || ida::die 'The IDA build appeared after review. Rerun setup.'
+    args=(install)
+    [[ "$verbose" == false ]] || args+=(--verbose)
+    PYTHON_CONFIGURE_OPTS='--enable-framework --enable-optimizations --with-lto' \
+        pyenv "${args[@]}" "$version:$name" ||
+        ida::die "Could not build $name. Check pyenv's output and inspect $prefix before retrying."
+)
+
+main() {
+    local requested='' app_override='' verbose=false yes=false
+    local version app switch root name prefix library='' action
+
+    while (( $# )); do
+        case "$1" in
+            -h|--help) ida::usage; return 0 ;;
+            -v|--verbose) verbose=true ;;
+            --yes) yes=true ;;
+            --ida-dir)
+                [[ $# -ge 2 && -n "$2" && "$2" != -* ]] || ida::die '--ida-dir requires a path.'
+                [[ -z "$app_override" ]] || ida::die '--ida-dir was supplied twice.'
+                app_override="$2"
+                shift
+            ;;
+            -*) ida::die "Unknown option: $1" ;;
+            *)
+                [[ -z "$requested" ]] || ida::die "Unexpected extra argument: $1"
+                requested="$1"
+            ;;
+        esac
+        shift
+    done
+
+    version="${requested:-3.13.8}"
+    [[ "$version" =~ ^3\.[0-9]+\.[0-9]+$ ]] || ida::die 'Use a full Python 3 version, such as 3.13.8.'
+    [[ "$(uname -s)" == Darwin ]] || ida::die 'This installer requires macOS.'
+    (( EUID != 0 )) || ida::die 'Run this script as your user, without sudo.'
+    command -v pyenv >/dev/null 2>&1 || ida::die 'pyenv not found. Install pyenv, then rerun this script.'
+
+    app="$(ida::find_app "$app_override")" || return 1
+    switch="$app/Contents/MacOS/idapyswitch"
+    root="$(pyenv root)" || ida::die 'Could not resolve the pyenv root.'
+    [[ "$root" == /* && "$root" != / && "$root" != *$'\n'* ]] || ida::die 'Expected an absolute pyenv root.'
+    root="${root%/}"
+    [[ ! -L "$root/versions" ]] || ida::die 'Refusing to install through a symlinked pyenv versions directory.'
+    name="ida-$version"
+    prefix="$root/versions/$name"
+    [[ ! -e "$root/versions/.$name.dotfiles-build" && ! -L "$root/versions/.$name.dotfiles-build" ]] ||
+        ida::die "Another setup or an unfinished build exists for $name. Review $root/versions/.$name.dotfiles-build."
+
+    if [[ -e "$prefix" || -L "$prefix" ]]; then
+        [[ -d "$prefix" && ! -L "$prefix" ]] || ida::die "Refusing to use a non-directory or symlink: $prefix"
+        library="$(ida::find_library "$prefix" "$version")" || ida::die "The existing build at $prefix is not usable. Review it before retrying."
+        action='Reuse the IDA-specific Python'
+    else
+        action='Build an IDA-specific Python'
+    fi
+
+    {
+        ida::step 'Review proposed changes'
+        ida::field 'IDA bundle' "$app"
+        ida::field 'Python' "$version ($name)"
+        ida::field 'Install path' "$prefix"
+        ida::field 'Action' "$action"
+        ida::field 'Register' "$switch"
+        printf '\n'
+    } >&2
+
+    if [[ "$yes" == false ]] && ! ida::confirm; then
+        ida::message '    Cancelled' '1' 'No Python or IDA changes.' >&2
+        return 0
+    fi
+
+    [[ ! -L "$root/versions" ]] || ida::die 'The pyenv versions directory changed after review.'
+    if [[ -z "$library" ]]; then
+        ida::step "Building Python $version as $name"
+        ida::build "$prefix" "$version" "$name" "$verbose"
+    fi
+
+    [[ -d "$prefix" && ! -L "$prefix" ]] || ida::die "No IDA-specific build at $prefix. Check pyenv version-alias support."
+    library="$(ida::find_library "$prefix" "$version")" || ida::die "No usable Python library at $prefix. IDA registration was not changed."
+    ida::step 'Registering Python with IDA'
+    ida::detail "$library"
+    if ! "$switch" --force-path "$library"; then
+        ida::warn 'Check the tool output and verify that the Python and IDA architectures match.'
+        ida::die 'Registration failed. The IDA-specific Python is still available.'
+    fi
+    ida::message '    Finished' '1;32' "IDA Pro registered with Python $version"
+}
+
+if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
+    main "$@"
+fi
