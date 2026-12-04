@@ -67,43 +67,68 @@ ida::find_app() (
     esac
 )
 
+ida::artifact_path() {
+    local root="$1" path="$2" directory target hops
+
+    for (( hops=0; hops<40; hops++ )); do
+        directory="$(cd -P -- "${path%/*}" 2>/dev/null && pwd -P)" || return 1
+        path="${directory%/}/${path##*/}"
+        [[ "$path" == "$root/"* ]] || return 1
+
+        if [[ ! -L "$path" ]]; then
+            [[ -f "$path" ]] || return 1
+            printf '%s\n' "$path"
+            return
+        fi
+
+        target="$(readlink "$path")" || return 1
+        case "$target" in
+            /*) path="$target" ;;
+            *) path="$directory/$target" ;;
+        esac
+    done
+    return 1
+}
+
+ida::build_version() {
+    local line pattern='^[[:blank:]]*#[[:blank:]]*define[[:blank:]]+PY_VERSION[[:blank:]]+"([^"]+)"'
+
+    while IFS= read -r line || [[ -n "$line" ]]; do
+        if [[ "$line" =~ $pattern ]]; then
+            printf '%s\n' "${BASH_REMATCH[1]}"
+            return
+        fi
+    done < "$1"
+    return 1
+}
+
 ida::find_library() {
-    local prefix="$1" version="$2" python="$1/bin/python${2%.*}"
-    [[ -x "$python" ]] || return 1
+    local prefix="$1" version="$2" abi="${2%.*}"
+    local root framework executable candidate artifact built_version=''
 
-    "$python" -I - "$prefix" "$version" <<'PYTHON'
-import os
-import sys
-import sysconfig
+    root="$(cd -P -- "$prefix" && pwd -P)" || return 1
+    framework="$root/Python.framework/Versions/$abi"
+    executable="$(ida::artifact_path "$root" "$root/bin/python$abi")" || return 1
+    [[ -x "$executable" ]] || return 1
 
-root = os.path.realpath(sys.argv[1])
-if not os.path.realpath(sys.executable).startswith(root + os.sep):
-    sys.exit('Python resolves outside the IDA-specific installation.')
-
-version = '.'.join(str(part) for part in sys.version_info[:3])
-if version != sys.argv[2]:
-    sys.exit('Expected Python {}, found {}.'.format(sys.argv[2], version))
-
-abi = '.'.join(version.split('.')[:2])
-framework = sysconfig.get_config_var('PYTHONFRAMEWORK') or 'Python'
-lib_dir = sysconfig.get_config_var('LIBDIR') or os.path.join(root, 'lib')
-lib_name = sysconfig.get_config_var('LDLIBRARY') or ''
-paths = [
-    os.path.join(root, 'lib', 'libpython' + abi + '.dylib'),
-    os.path.join(root, framework + '.framework', 'Versions', abi, framework),
-    os.path.join(sys.prefix, framework),
-]
-if lib_name.endswith('.dylib'):
-    paths.append(os.path.join(lib_dir, lib_name))
-
-for path in paths:
-    resolved = os.path.realpath(path)
-    if resolved.startswith(root + os.sep) and os.path.isfile(resolved):
-        print(resolved)
+    # Inspect the installed CPython header rather than running an interpreter.
+    for candidate in "$root/include/python$abi/patchlevel.h" "$root/include/python${abi}m/patchlevel.h" \
+        "$framework/include/python$abi/patchlevel.h" "$framework/include/python${abi}m/patchlevel.h" \
+        "$framework/Headers/patchlevel.h"; do
+        artifact="$(ida::artifact_path "$root" "$candidate")" || continue
+        built_version="$(ida::build_version "$artifact")" || return 1
         break
-else:
-    sys.exit('No Python framework or dylib found inside the IDA-specific installation.')
-PYTHON
+    done
+    [[ "$built_version" == "$version" ]] || return 1
+
+    for candidate in "$framework/Python" "$root/lib/libpython$version.dylib" \
+        "$root/lib/libpython$abi.dylib" "$root/lib/libpython${abi}m.dylib"; do
+        artifact="$(ida::artifact_path "$root" "$candidate")" || continue
+        [[ -s "$artifact" ]] || continue
+        printf '%s\n' "$artifact"
+        return
+    done
+    return 1
 }
 
 ida::confirm() {
