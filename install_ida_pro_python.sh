@@ -204,17 +204,50 @@ else
 fi
 
 PYTHON_ABI="${PYVER%.*}"
+[[ -d "$PYENV_PFX" && ! -L "$PYENV_PFX" ]] ||
+    common::die "Expected an IDA-specific Python directory at $PYENV_PFX. Rerun with --rebuild."
+BUILD_ROOT="$(common::exec_as_target realpath -e -- "$PYENV_PFX")" ||
+    common::die "Could not resolve $PYENV_PFX. Rerun with --rebuild."
 
-for LIBPY in "$PYENV_PFX/lib/libpython$PYTHON_ABI.so" "$PYENV_PFX"/lib/libpython"$PYTHON_ABI".so.*; do
-    [[ ! -f "$LIBPY" ]] || break
+PYTHON_EXE="$(common::exec_as_target realpath -e -- "$BUILD_ROOT/bin/python$PYTHON_ABI")" ||
+    common::die "The Python executable is missing in $PYENV_PFX. Rerun with --rebuild."
+[[ "$PYTHON_EXE" == "$BUILD_ROOT/"* && -f "$PYTHON_EXE" ]] && common::exec_as_target test -x "$PYTHON_EXE" ||
+    common::die "Expected an executable Python inside $PYENV_PFX. Rerun with --rebuild."
+
+# Inspect CPython's installed version header without starting Python.
+VERSION_HEADER=''
+for header in "$BUILD_ROOT/include/python$PYTHON_ABI/patchlevel.h" "$BUILD_ROOT/include/python${PYTHON_ABI}m/patchlevel.h"; do
+    resolved="$(common::exec_as_target realpath -e -- "$header" 2>/dev/null)" || continue
+    if [[ "$resolved" == "$BUILD_ROOT/"* && -f "$resolved" ]]; then
+        VERSION_HEADER="$resolved"
+        break
+    fi
 done
+[[ -n "$VERSION_HEADER" ]] ||
+    common::die "No Python version header inside $PYENV_PFX. Rerun with --rebuild."
 
-[[ -f "$LIBPY" ]] || common::die "libpython shared object not found under $PYENV_PFX/lib for Python $PYVER. Rerun with --rebuild."
+BUILT_VERSION=''
+version_pattern='^[[:blank:]]*#[[:blank:]]*define[[:blank:]]+PY_VERSION[[:blank:]]+"([^"]+)"'
+while IFS= read -r line || [[ -n "$line" ]]; do
+    if [[ "$line" =~ $version_pattern ]]; then
+        BUILT_VERSION="${BASH_REMATCH[1]}"
+        break
+    fi
+done < "$VERSION_HEADER"
+[[ "$BUILT_VERSION" == "$PYVER" ]] ||
+    common::die "Expected Python $PYVER in $PYENV_PFX; found ${BUILT_VERSION:-no version}. Rerun with --rebuild."
 
-BUILT_VERSION="$(common::exec_as_target env LD_LIBRARY_PATH="$PYENV_PFX/lib" \
-    "$PYENV_PFX/bin/python$PYTHON_ABI" -I -c 'import platform; print(platform.python_version())')" ||
-    common::die "Python cannot run from $PYENV_PFX. Rerun with --rebuild."
-[[ "$BUILT_VERSION" == "$PYVER" ]] || common::die "Expected Python $PYVER in $PYENV_PFX; found $BUILT_VERSION."
+LIBPY=''
+for lib_abi in "$PYTHON_ABI" "${PYTHON_ABI}m"; do
+    for library in "$BUILD_ROOT/lib/libpython$lib_abi.so" "$BUILD_ROOT"/lib/libpython"$lib_abi".so.*; do
+        resolved="$(common::exec_as_target realpath -e -- "$library" 2>/dev/null)" || continue
+        if [[ "$resolved" == "$BUILD_ROOT/"* && -f "$resolved" && -s "$resolved" ]]; then
+            LIBPY="$resolved"
+            break 2
+        fi
+    done
+done
+[[ -n "$LIBPY" ]] || common::die "No libpython shared object inside $PYENV_PFX. Rerun with --rebuild."
 BUILD_READY=true
 
 common::step "Build complete: $PYENV_PFX"
