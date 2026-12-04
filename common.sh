@@ -3,35 +3,49 @@
 common::use_color() {
     [[ -z "${NO_COLOR+x}" && -z "${DOTFILES_NO_COLOR:-}" ]] || return 1
 
-    [[ -n "${DOTFILES_COLOR:-}" || ( -t 1 && "${TERM:-}" != dumb ) ]]
+    [[ -n "${DOTFILES_COLOR:-}" || ( -t 1 && -n "${TERM:-}" && "$TERM" != dumb ) ]]
 }
 
 common::message() {
-    local prefix="$1" color="$2" bold="$3" message="$4"
+    local prefix="$1" style="$2" message="$3"
 
-    if ! common::use_color; then
-        printf '%s %s\n' "$prefix" "$message"
-    elif [[ "$bold" == true ]]; then
-        printf '\033[%sm%s\033[0m \033[1m%s\033[0m\n' "$color" "$prefix" "$message"
+    if common::use_color; then
+        printf '\033[%sm%s\033[0m %s\n' "$style" "$prefix" "$message"
     else
-        printf '\033[%sm%s\033[0m %s\n' "$color" "$prefix" "$message"
+        printf '%s %s\n' "$prefix" "$message"
     fi
 }
 
 common::step() {
-    common::message '==>' 34 true "$*"
+    common::message '==>' '1;36' "$*"
 }
 
 common::detail() {
-    printf '%s\n' "$*"
+    local line
+
+    while IFS= read -r line; do
+        if [[ -n "$line" ]]; then
+            printf '    %s\n' "$line"
+        else
+            printf '\n'
+        fi
+    done <<< "$*"
+}
+
+common::field() {
+    if common::use_color; then
+        printf '    \033[1m%-11s\033[0m  %s\n' "$1" "$2"
+    else
+        printf '    %-11s  %s\n' "$1" "$2"
+    fi
 }
 
 common::warn() {
-    common::message 'Warning:' 33 false "$*" >&2
+    common::message 'warning:' '1;33' "$*" >&2
 }
 
 common::error() {
-    common::message 'Error:' 31 false "$*" >&2
+    common::message 'error:' '1;31' "$*" >&2
 }
 
 common::die() {
@@ -49,10 +63,20 @@ common::curl_https() {
 }
 
 common::usage() {
-    printf 'Usage: %s\n\n%s\n\nOptions:\n' "$1" "$2"
+    local synopsis="$1" description="$2" index width=0
     shift 2
+    local -a options=("$@" '-h, --help' 'show this help')
 
-    printf '  %-20s %s\n' "$@" '-h, --help' 'display this help'
+    for (( index=0; index<${#options[@]}; index+=2 )); do
+        if (( ${#options[index]} > width )); then
+            width=${#options[index]}
+        fi
+    done
+
+    printf 'Usage: %s\n\n%s\n\nOptions:\n' "$synopsis" "$description"
+    for (( index=0; index<${#options[@]}; index+=2 )); do
+        printf '  %-*s  %s\n' "$width" "${options[index]}" "${options[index+1]}"
+    done
 }
 
 common::parse_no_options() {
@@ -72,8 +96,11 @@ common::parse_no_options() {
 }
 
 common::summary() {
-    common::step 'Summary'
-    printf '📦  %s\n' "$1"
+    common::message '    Finished' '1;32' "$*"
+}
+
+common::outcome() {
+    common::message "    $1" '1' "$2"
 }
 
 common::resolve_target_user() {

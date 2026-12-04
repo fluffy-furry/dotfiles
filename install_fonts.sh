@@ -56,10 +56,8 @@ fonts::list() {
     common::step 'Available fonts (latest stable release)'
 
     for id in "${FONT_IDS[@]}"; do
-        printf '  %-18s %-30s %s\n' \
-            "$id" \
-            "${FONT_LABEL[$id]}" \
-            "${FONT_REPOSITORY[$id]}"
+        printf '    %-16s  %s\n    %-16s  %s\n' \
+            "$id" "${FONT_LABEL[$id]}" '' "${FONT_REPOSITORY[$id]}"
     done
 }
 
