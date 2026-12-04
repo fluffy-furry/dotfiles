@@ -4,22 +4,34 @@ set -euo pipefail
 source "$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)/common.sh"
 
 TEMP_DIR=""
+BOOT_STAGE=""
+BACKUP_DIR=""
+CHANGES_STARTED=false
 TPM_DEVICE=auto
-DRACUT_MODULES=""
+CRYPTTAB_NAME=""
+CRYPTTAB_OPTIONS=""
+CRYPTTAB_CHANGED=false
+DRACUT_MODULES=()
+BOOT_IMAGES=()
+BOOT_KERNELS=()
 
 tpm::cleanup() {
+    local status=$?
+
+    if (( status != 0 )) && [[ "$CHANGES_STARTED" == true ]]; then
+        common::warn "TPM or boot changes may be in place. Review before rebooting. Backups: $BACKUP_DIR"
+    fi
+
+    [[ -z "$BOOT_STAGE" ]] || rm -rf -- "$BOOT_STAGE" || true
     [[ -z "$TEMP_DIR" ]] || rm -rf -- "$TEMP_DIR" || true
 }
 
 tpm::usage() {
-    common::detail 'Usage: sudo ./configure_tpm.sh [--device /dev/DEVICE] [--pcr7]'
-    common::detail 'Choose a LUKS2 device, enroll TPM2, update crypttab, and regenerate dracut.'
-    common::detail 'Installs missing dependencies on Debian/Ubuntu and Fedora, including dracut.'
-    common::detail 'Installing dracut requires an interactive package-manager review.'
-    common::detail 'Use --device to skip device selection. Existing setups can be kept, repaired, or re-enrolled.'
-    common::detail 'Use --pcr7 to bind new or replacement enrollment to PCR 7.'
-    common::detail 'Otherwise, use the systemd default PCR policy.'
-    common::detail 'Keep your working LUKS passphrase/recovery key for fallback at boot.'
+    common::usage 'sudo ./configure_tpm.sh [options]' 'Enroll a LUKS2 volume for TPM2 unlock.' \
+        '    --device DEVICE' 'select a LUKS2 block device' \
+        '    --pcr7'          'bind to PCR 7 (default: systemd policy)'
+
+    common::detail 'Requires an existing dracut setup. Early boot updates support conventional standalone /boot initramfs images only.'
 }
 
 tpm::choose() {
@@ -29,40 +41,49 @@ tpm::choose() {
 
     [[ -t 0 ]] || common::die 'Menu selection needs a terminal.'
     (( ${#options[@]} <= ${#keys} )) || common::die 'Too many devices for the menu. Use --device.'
+
     for (( index=0; index<${#options[@]}; index++ )); do
         common::detail "${keys:index:1}) ${options[index]}" >&2
     done
+
     common::detail 'q) Quit' >&2
+
     while true; do
         if ! IFS= read -r -s -n 1 -p 'Choice: ' choice; then
             printf '\n' >&2
+
             return 1
         fi
+
         printf '\n' >&2
         [[ "$choice" != q && "$choice" != Q ]] || return 1
+
         for (( index=0; index<${#options[@]}; index++ )); do
             if [[ "$choice" == "${keys:index:1}" ]]; then
                 printf '%s\n' "$((index + 1))"
+
                 return 0
             fi
         done
+
         [[ -z "$choice" ]] || common::warn 'Choose one of the listed keys.'
     done
 }
 
 tpm::choose_device() {
-    local devices argument choice
+    local choice
     local -a candidates=()
 
-    devices="$(blkid -t TYPE=crypto_LUKS -o device || true)"
-    while IFS= read -r argument; do
-        [[ -z "$argument" ]] || candidates+=("$argument")
-    done <<< "$devices"
+    mapfile -t candidates < <(blkid -t TYPE=crypto_LUKS -o device)
+
     (( ${#candidates[@]} )) || common::die 'No LUKS devices found.'
     [[ -t 0 ]] || common::die 'Device selection needs a terminal; use --device.'
+
     common::step 'Choose the LUKS device to enroll:' >&2
     lsblk -o NAME,SIZE,TYPE,FSTYPE,MOUNTPOINTS >&2
+
     choice="$(tpm::choose "${candidates[@]}")" || return 1
+
     printf '%s\n' "${candidates[choice - 1]}"
 }
 
@@ -70,304 +91,502 @@ tpm::crypttab() {
     local file="$1" device="$2" uuid="$3"
     local line name source key options extra resolved option updated
     local matches=0
-    local changed=false tpm_count=0
     local -a lines=() opts=()
 
-    TPM_DEVICE=auto
+    CRYPTTAB_CHANGED=false
+
     while IFS= read -r line || [[ -n "$line" ]]; do
+        lines+=("$line")
         read -r name source key options extra <<< "$line"
-        if [[ -z "$name" || "$name" == \#* ]]; then
-            lines+=("$line")
-            continue
-        fi
-        resolved=""
-        if [[ "$source" == /dev/* ]]; then
-            resolved="$(readlink -f -- "$source")"
-        elif [[ "$source" == UUID=* || "$source" == LABEL=* || "$source" == PARTUUID=* || "$source" == PARTLABEL=* ]]; then
-            resolved="$(blkid -t "$source" -o device || true)"
-        fi
-        if [[ "$source" != "UUID=$uuid" && "$resolved" != "$device" ]]; then
-            lines+=("$line")
-            continue
-        fi
+
+        [[ -n "$name" && "$name" != \#* ]] || continue
+
+        case "$source" in
+            "UUID=$uuid") resolved="$device" ;;
+            /dev/*) resolved="$(readlink -f -- "$source" || true)" ;;
+            UUID=*|LABEL=*|PARTUUID=*|PARTLABEL=*) resolved="$(blkid -t "$source" -o device || true)" ;;
+            *) continue ;;
+        esac
+
+        [[ "$resolved" == "$device" ]] || continue
+
         matches=$((matches + 1))
         [[ -z "$extra" || "$extra" == \#* ]] || common::die 'Unexpected fields in the selected crypttab entry.'
         [[ "$key" == none || "$key" == - || -z "$key" ]] ||
             common::die 'The selected entry uses a key file; review its unlock policy manually first.'
+
         updated=""
-        tpm_count=0
+        TPM_DEVICE=""
         IFS=, read -r -a opts <<< "$options"
+
         for option in "${opts[@]}"; do
             case "$option" in
                 ''|-) continue ;;
+
                 tpm2-device=*)
-                    tpm_count=$((tpm_count + 1))
+                    [[ -z "$TPM_DEVICE" ]] || common::die 'The selected crypttab entry has duplicate TPM device options.'
                     TPM_DEVICE="${option#*=}"
                     [[ "$TPM_DEVICE" == auto || "$TPM_DEVICE" =~ ^/dev/tpmrm[0-9]+$ ]] ||
                         common::die "Review the existing TPM device option before continuing: $option"
                 ;;
+
                 header=*) common::die 'Detached LUKS headers are not supported.' ;;
                 plain|swap|tmp|tmp=*) common::die 'Refusing an entry configured as plain, swap, or temporary storage.' ;;
             esac
+
             updated+="${updated:+,}$option"
         done
-        (( tpm_count <= 1 )) || common::die 'The selected crypttab entry has duplicate TPM device options.'
-        if (( tpm_count == 1 )); then
-            lines+=("$line")
-        else
-            changed=true
+
+        if [[ -z "$TPM_DEVICE" ]]; then
+            TPM_DEVICE=auto
+            CRYPTTAB_CHANGED=true
             updated+="${updated:+,}tpm2-device=auto"
-            lines+=("$name $source ${key:-none} $updated${extra:+ $extra}")
+            lines[-1]="$name $source ${key:-none} $updated${extra:+ $extra}"
         fi
+
+        CRYPTTAB_NAME="$name"
+        CRYPTTAB_OPTIONS="$updated"
     done < "$file"
+
     [[ "$matches" -eq 1 ]] ||
         common::die "Expected one existing crypttab entry for $device; found $matches. No entry was added or guessed."
-    if [[ "$changed" == true ]]; then
+
+    if [[ "$CRYPTTAB_CHANGED" == true ]]; then
         printf '%s\n' "${lines[@]}"
     else
         cat -- "$file"
     fi
 }
 
-tpm::install_packages() {
-    local device_package package
-    local install_dracut=false refreshed=false
-    local -a packages=() missing=()
-
-    if ! command -v dracut >/dev/null 2>&1; then
-        install_dracut=true
-        [[ -t 0 ]] || common::die 'Dracut is missing. Rerun in a terminal to review its installation.'
-        common::warn 'Installing dracut can replace the current initramfs generator. Review the package-manager transaction.'
-    fi
-    if command -v apt-get >/dev/null 2>&1; then
-        device_package="$(apt-cache pkgnames libtss2-tcti-device | LC_ALL=C sort | head -n 1)"
-        if [[ -z "$device_package" ]]; then
-            common::step 'Refreshing apt package lists...'
-            apt-get update
-            refreshed=true
-            device_package="$(apt-cache pkgnames libtss2-tcti-device | LC_ALL=C sort | head -n 1)"
-        fi
-        [[ "$device_package" =~ ^libtss2-tcti-device[0-9]+(t64)?$ ]] ||
-            common::die 'Could not resolve the Debian TPM2-TSS device transport package.'
-        packages=(tpm2-tools "$device_package" cryptsetup)
-        if ! command -v systemd-cryptenroll >/dev/null 2>&1 ||
-            [[ ! -x /usr/lib/systemd/systemd-cryptsetup && ! -x /lib/systemd/systemd-cryptsetup ]]; then
-            if apt-cache show systemd-cryptsetup >/dev/null 2>&1; then
-                packages+=(systemd-cryptsetup)
-            else
-                packages+=(systemd)
-            fi
-        fi
-        [[ "$install_dracut" == false ]] || packages+=(dracut)
-        for package in "${packages[@]}"; do
-            if [[ "$(dpkg-query -W -f='${Status}' "$package" 2>/dev/null || true)" != 'install ok installed' ]]; then
-                missing+=("$package")
-            fi
-        done
-        if (( ${#missing[@]} )); then
-            common::step "Installing missing packages: ${missing[*]}"
-            [[ "$refreshed" == true ]] || apt-get update
-            if [[ "$install_dracut" == true ]]; then
-                apt-get install "${missing[@]}"
-            else
-                apt-get install -y "${missing[@]}"
-            fi
-        fi
-    elif command -v dnf >/dev/null 2>&1; then
-        packages=(tpm2-tss tpm2-tools cryptsetup systemd-cryptsetup)
-        [[ "$install_dracut" == false ]] || packages+=(dracut)
-        for package in "${packages[@]}"; do
-            rpm -q "$package" >/dev/null 2>&1 || missing+=("$package")
-        done
-        if (( ${#missing[@]} )); then
-            common::step "Installing missing packages: ${missing[*]}"
-            if [[ "$install_dracut" == true ]]; then
-                dnf install "${missing[@]}"
-            else
-                dnf install -y "${missing[@]}"
-            fi
-        fi
-    else
-        common::die 'Supported package managers: apt-get and dnf.'
-    fi
-    (( ${#missing[@]} )) || common::detail 'TPM dependencies are already installed.'
-}
-
 tpm::check_requirements() {
-    local command_name modules module
+    local command_name
 
-    for command_name in dracut lsinitrd cryptsetup systemd-cryptenroll tpm2 \
-        blkid lsblk readlink flock grep cmp cp mv install chmod mktemp uname; do
+    for command_name in blkid lsblk readlink flock cryptsetup systemd-cryptenroll tpm2; do
         command -v "$command_name" >/dev/null 2>&1 ||
             common::die "Missing required command: $command_name. Install it with your package manager, then rerun."
     done
+
     [[ -x /usr/lib/systemd/systemd-cryptsetup || -x /lib/systemd/systemd-cryptsetup ]] ||
         common::die 'The systemd-cryptsetup executable is missing.'
     compgen -G '/dev/tpmrm*' >/dev/null || common::die 'No TPM2 resource-manager device found. Check firmware TPM settings.'
+
     systemd-cryptenroll --tpm2-device=list
+}
+
+tpm::check_generator() {
+    command -v dracut >/dev/null 2>&1 ||
+        common::die 'Dracut must already be configured as your initramfs generator. This script will not switch it.'
+
+    if command -v dpkg-query >/dev/null 2>&1 &&
+        [[ "$(dpkg-query -W -f='${Status}' initramfs-tools 2>/dev/null || true)" == 'install ok installed' ]]; then
+        common::die 'initramfs-tools is installed. This script does not switch initramfs generators.'
+    fi
+}
+
+tpm::probe_device() {
+    local node="$TPM_DEVICE"
+    local -a candidates=(/dev/tpmrm*)
+
+    if [[ "$node" == auto ]]; then
+        (( ${#candidates[@]} == 1 )) || common::die 'Multiple TPM resource managers; set the required tpm2-device in crypttab.'
+        node="${candidates[0]}"
+    fi
+
+    [[ -c "$node" ]] || common::die "Not a TPM resource-manager device: $node"
+    tpm2 getcap -T "device:$node" properties-fixed >/dev/null || common::die "Could not communicate with TPM at $node."
+}
+
+tpm::needs_initramfs() {
+    local uuid="$1" cmdline
+
+    case ",$CRYPTTAB_OPTIONS," in
+        *,force,*|*,initramfs,*|*,x-initrd.attach,*) return 0 ;;
+    esac
+
+    local uuid_pattern="(^|[[:space:]])(rd\.)?luks\.(uuid=(luks-)?$uuid([[:space:]]|$)|name=$uuid=)"
+
+    if grep -qE "$uuid_pattern" /proc/cmdline; then
+        return 0
+    fi
+
+    cmdline="$(dracut --print-cmdline --add crypt)" ||
+        common::die 'Could not determine which LUKS volumes dracut needs at early boot.'
+
+    grep -qE "$uuid_pattern" <<< "$cmdline"
+}
+
+tpm::check_dracut_modules() {
+    local modules module
+
+    command -v lsinitrd >/dev/null 2>&1 || common::die 'Missing lsinitrd. Install it with your package manager, then rerun.'
+
     modules="$(dracut --list-modules)"
-    for module in systemd crypt tpm2-tss; do
-        grep -qxE "[[:space:]]*$module[[:space:]]*" <<< "$modules" ||
+    DRACUT_MODULES=(systemd crypt)
+
+    if grep -qxE '[[:space:]]*systemd-cryptsetup[[:space:]]*' <<< "$modules"; then
+        DRACUT_MODULES+=(systemd-cryptsetup)
+    fi
+
+    DRACUT_MODULES+=(tpm2-tss)
+
+    for module in "${DRACUT_MODULES[@]}"; do
+        grep -qxE "[[:space:]]*${module}[[:space:]]*" <<< "$modules" ||
             common::die "Missing dracut module: $module. Install your distribution's dracut modules, then rerun."
     done
-    DRACUT_MODULES='systemd crypt tpm2-tss'
-    if grep -qxE '[[:space:]]*systemd-cryptsetup[[:space:]]*' <<< "$modules"; then
-        DRACUT_MODULES='systemd crypt systemd-cryptsetup tpm2-tss'
-    fi
-    common::detail 'Verified TPM tools, systemd-cryptsetup, and required dracut modules'
+}
+
+tpm::find_boot_images() {
+    local boot_dir="$1" modules_dir="$2" running_kernel="$3"
+    local image filename kernel modules module_dir owner mode
+    local -A seen=()
+
+    for image in "$boot_dir"/EFI/Linux/*.efi "$boot_dir"/efi/EFI/Linux/*.efi /efi/EFI/Linux/*.efi; do
+        [[ ! -e "$image" ]] || common::die 'Unified kernel images are not supported by this script.'
+    done
+
+    BOOT_IMAGES=()
+    BOOT_KERNELS=()
+
+    for image in "$boot_dir"/initrd.img-* "$boot_dir"/initramfs-*.img; do
+        [[ -e "$image" || -L "$image" ]] || continue
+        filename="${image##*/}"
+
+        case "$filename" in
+            initrd.img-*) kernel="${filename#initrd.img-}" ;;
+            initramfs-*) kernel="${filename#initramfs-}"; kernel="${kernel%.img}" ;;
+        esac
+
+        [[ "$kernel" =~ ^[a-zA-Z0-9._+-]+$ && "$kernel" != 0-rescue-* && -d "$modules_dir/$kernel" ]] || continue
+        [[ -f "$image" && -s "$image" && ! -L "$image" ]] || common::die "Expected a regular initramfs file: $image"
+        read -r owner mode < <(stat -c '%u %a' -- "$image") || common::die "Could not inspect $image."
+        [[ "$owner" == 0 ]] || common::die "Expected a root-owned initramfs file: $image"
+        (( (8#$mode & 022) == 0 )) || common::die "Refusing a group- or world-writable initramfs file: $image"
+        [[ ! -v 'seen[$kernel]' ]] || common::die "Multiple initramfs paths for $kernel. Review the boot layout manually."
+
+        modules="$(lsinitrd -m "$image")" || common::die "Could not inspect $image."
+        grep -qxE '[[:space:]]*base[[:space:]]*' <<< "$modules" ||
+            common::die "Could not identify $image as a dracut image. This script will not replace it."
+
+        seen["$kernel"]=true
+        BOOT_KERNELS+=("$kernel")
+        BOOT_IMAGES+=("$image")
+    done
+
+    [[ -v 'seen[$running_kernel]' ]] || common::die "No supported standalone dracut image for the running kernel: $running_kernel"
+
+    for module_dir in "$modules_dir"/*; do
+        kernel="${module_dir##*/}"
+        [[ -f "$module_dir/vmlinuz" || -f "$boot_dir/vmlinuz-$kernel" ]] || continue
+        [[ -v 'seen[$kernel]' ]] || common::die "No supported standalone dracut image for installed kernel $kernel."
+    done
+}
+
+tpm::check_boot_references() {
+    local boot_dir="$1" uuid="$2" path index
+    local -a configs=()
+
+    for path in "$boot_dir"/grub/grub.cfg "$boot_dir"/grub2/grub.cfg "$boot_dir"/loader/entries/*.conf; do
+        [[ ! -f "$path" ]] || configs+=("$path")
+    done
+
+    (( ${#configs[@]} )) || common::die 'No supported GRUB or Boot Loader Specification configuration found.'
+
+    for index in "${!BOOT_IMAGES[@]}"; do
+        if ! awk -v kernel="${BOOT_KERNELS[index]}" -v image="${BOOT_IMAGES[index]##*/}" -v uuid="$uuid" '
+            function finish_entry() {
+                if (active && !found) invalid = 1
+                active = found = 0
+            }
+
+            FNR == 1 { finish_entry() }
+
+            $1 ~ /^linux(efi|16)?$/ {
+                finish_entry()
+                path = $2
+                sub(/^.*\//, "", path)
+                if (path != "vmlinuz-" kernel) next
+                seen = active = 1
+
+                for (i = 3; i <= NF; i++) {
+                    arg = $i
+                    sub(/^rd\./, "", arg)
+                    if (arg == "luks=0" || arg == "luks.crypttab=0" ||
+                        index(arg, "luks.options=" uuid "=") == 1) invalid = 1
+                }
+            }
+
+            active && $1 ~ /^initrd(efi|16)?$/ {
+                for (i = 2; i <= NF; i++) {
+                    if ($i == "/" image || $i == "/boot/" image) found = 1
+                }
+            }
+
+            END { finish_entry(); if (invalid || !seen) exit 1 }
+        ' "${configs[@]}"; then
+            common::die "Could not confirm ${BOOT_IMAGES[index]} in the boot entries, or a LUKS boot argument conflicts. Review the boot configuration manually."
+        fi
+    done
 }
 
 tpm::initramfs_ready() (
-    local device="$1" uuid="$2"
-    local expected_tpm="$TPM_DEVICE"
+    local image="$1" device="$2" uuid="$3"
+    local expected_name="$CRYPTTAB_NAME" expected_options="$CRYPTTAB_OPTIONS"
     local modules module
 
-    modules="$(lsinitrd -m -k "$(uname -r)" 2>/dev/null)" || return 1
-    for module in systemd crypt tpm2-tss; do
-        grep -qxE "[[:space:]]*$module[[:space:]]*" <<< "$modules" || return 1
+    [[ -s "$image" ]] || return 1
+    modules="$(lsinitrd -m "$image")" || return 1
+
+    for module in "${DRACUT_MODULES[@]}"; do
+        grep -qxE "[[:space:]]*${module}[[:space:]]*" <<< "$modules" || return 1
     done
-    lsinitrd -k "$(uname -r)" -f etc/crypttab > "$TEMP_DIR/initramfs.crypttab" 2>/dev/null || return 1
-    tpm::crypttab "$TEMP_DIR/initramfs.crypttab" "$device" "$uuid" > "$TEMP_DIR/initramfs.expected" 2>/dev/null || return 1
-    cmp -s "$TEMP_DIR/initramfs.crypttab" "$TEMP_DIR/initramfs.expected" || return 1
-    [[ "$TPM_DEVICE" == "$expected_tpm" ]] || return 1
-    return 0
+
+    lsinitrd -f etc/crypttab "$image" > "$TEMP_DIR/initramfs.crypttab" || return 1
+    tpm::crypttab "$TEMP_DIR/initramfs.crypttab" "$device" "$uuid" > /dev/null 2>&1 || return 1
+
+    [[ "$CRYPTTAB_CHANGED" == false && "$CRYPTTAB_NAME" == "$expected_name" && "$CRYPTTAB_OPTIONS" == "$expected_options" ]]
 )
+
+tpm::stage_boot_images() {
+    local boot_dir="$1" device="$2" uuid="$3" index image staged
+
+    BOOT_STAGE="$(mktemp -d "$boot_dir/.dotfiles-tpm.XXXXXXXX")"
+
+    for index in "${!BOOT_IMAGES[@]}"; do
+        image="${BOOT_IMAGES[index]}"
+        staged="$BOOT_STAGE/${image##*/}"
+
+        common::step "Building and verifying a separate image for ${BOOT_KERNELS[index]}..."
+
+        # Let dracut filter the proposed crypttab normally without changing the live file.
+        unshare --mount --propagation private -- bash -c '
+            set -eu
+            mount --bind "$1" /etc/crypttab
+            shift
+            exec dracut "$@"
+        ' bash "$TEMP_DIR/crypttab" --rebuild "$BACKUP_DIR/${image##*/}" --no-uefi \
+            --add "${DRACUT_MODULES[*]}" --kver "${BOOT_KERNELS[index]}" "$staged" ||
+            common::die "Dracut failed to stage $image. No boot images or enrollment were changed."
+
+        tpm::initramfs_ready "$staged" "$device" "$uuid" ||
+            common::die "Could not verify the staged image for $image. No boot images or enrollment were changed."
+        cp --attributes-only --preserve=all -- "$image" "$staged"
+    done
+}
+
+tpm::assert_unchanged() {
+    local path="$1" original="$2"
+
+    if [[ ! -L "$path" ]]; then
+        if [[ -e "$original" ]]; then
+            cmp -s -- "$path" "$original" && return 0
+        else
+            [[ ! -e "$path" ]] && return 0
+        fi
+    fi
+
+    common::die "$path changed during setup. Review the current configuration.${BACKUP_DIR:+ Backups: $BACKUP_DIR}"
+}
+
+tpm::publish_boot_images() {
+    local image
+
+    for image in "${BOOT_IMAGES[@]}"; do
+        tpm::assert_unchanged "$image" "$BACKUP_DIR/${image##*/}"
+        mv -fT -- "$BOOT_STAGE/${image##*/}" "$image" ||
+            common::die "Could not publish $image. Some changes may be in place. Boot images and configuration backups: $BACKUP_DIR"
+    done
+}
 
 main() {
     local device="" choice=""
-    local argument uuid metadata backup
-    local config=/etc/dracut.conf.d/90-dotfiles-tpm.conf
+    local uuid image metadata
+    local crypttab=/etc/crypttab config=/etc/dracut.conf.d/90-dotfiles-tpm.conf
     local policy='with the systemd default PCR policy'
     local -a enroll_options=()
-    local enroll=true
+    local enroll=true rebuild_initramfs=false
 
     while (( $# )); do
-        argument="$1"
-        case "$argument" in
+        case "$1" in
             --device)
                 (( $# >= 2 )) || common::die '--device requires a path.'
                 [[ -z "$device" ]] || common::die '--device was supplied twice.'
+
                 device="$2"
                 shift 2
             ;;
+
             --pcr7)
                 enroll_options+=(--tpm2-pcrs=7)
                 policy='with PCR 7'
                 shift
             ;;
+
             -h|--help)
                 tpm::usage
+
                 return 0
             ;;
-            *) common::die "Unknown argument: $argument" ;;
+
+            *) common::die "Unknown argument: $1" ;;
         esac
     done
-    [[ "$(uname -s)" == Linux ]] || common::die 'This script currently supports Linux only.'
+
+    common::require_linux
     [[ "$EUID" -eq 0 ]] || common::die 'Run this system setup script with sudo.'
-    [[ -f /etc/crypttab && ! -L /etc/crypttab ]] || common::die 'Expected a regular /etc/crypttab file.'
-    for argument in blkid readlink flock; do
-        command -v "$argument" >/dev/null 2>&1 || common::die "Missing required command: $argument"
-    done
+    [[ -f "$crypttab" && ! -L "$crypttab" ]] || common::die "Expected a regular $crypttab file."
+
+    command -v flock >/dev/null 2>&1 || common::die 'Missing required command: flock'
     exec 9>/run/lock/dotfiles-setup-tpm.lock
     flock -n 9 || common::die 'Another TPM setup is running.'
 
-    common::step 'Checking system dependencies...'
-    tpm::install_packages
-    common::step 'Checking TPM and dracut support...'
+    common::step 'Checking TPM support and installed tools...'
     tpm::check_requirements
+
     if [[ -z "$device" ]]; then
         device="$(tpm::choose_device)" || common::die 'Device selection cancelled.'
     fi
-    device="$(readlink -f -- "$device")"
+
     [[ -b "$device" ]] || common::die "Not a block device: $device"
+
+    device="$(readlink -f -- "$device")"
     cryptsetup isLuks --type luks2 "$device" || common::die 'The selected device must use LUKS2.'
+
     uuid="$(cryptsetup luksUUID "$device")"
+    [[ "$uuid" =~ ^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$ ]] ||
+        common::die 'Could not read a valid LUKS UUID.'
+
     common::step "Selected $device (LUKS UUID $uuid)"
+
     umask 077
     TEMP_DIR="$(mktemp -d /etc/.dotfiles-tpm.XXXXXXXX)"
     trap tpm::cleanup EXIT
-    cp -a /etc/crypttab "$TEMP_DIR/crypttab.original"
+    trap 'exit 129' HUP
+    trap 'exit 130' INT
+    trap 'exit 143' TERM
+
+    cp -a -- "$crypttab" "$TEMP_DIR/crypttab.original"
     tpm::crypttab "$TEMP_DIR/crypttab.original" "$device" "$uuid" > "$TEMP_DIR/crypttab"
-    if cmp -s /etc/crypttab "$TEMP_DIR/crypttab"; then
-        common::detail "The existing crypttab entry already uses TPM device $TPM_DEVICE."
-    else
+    tpm::probe_device
+
+    if [[ "$CRYPTTAB_CHANGED" == true ]]; then
         common::detail 'The existing crypttab entry needs a TPM device option.'
-    fi
-    if tpm::initramfs_ready "$device" "$uuid"; then
-        common::detail 'The running kernel initramfs already includes TPM modules and a TPM crypttab entry'
     else
-        common::warn 'Could not verify TPM boot configuration in the running kernel initramfs. Repair will rebuild it.'
+        common::detail "The existing crypttab entry already uses TPM device $TPM_DEVICE."
     fi
+
     metadata="$(LC_ALL=C SYSTEMD_COLORS=0 systemd-cryptenroll "$device")"
+
     if grep -qE '^[[:space:]]*[0-9]+[[:space:]]+tpm2[[:space:]]*$' <<< "$metadata"; then
-        enroll=false
         common::detail 'This device already has a TPM enrollment.'
         common::detail "$metadata"
-        if [[ -t 0 ]]; then
-            choice="$(tpm::choose 'Keep current setup' 'Keep enrollment and repair boot configuration' "Replace TPM enrollment $policy")" ||
-                common::die 'Setup cancelled.'
-            case "$choice" in
-                1)
-                    common::summary 'Existing TPM enrollment, crypttab, and dracut settings preserved'
-                    return 0
-                ;;
-                2) ;;
-                3)
-                    enroll=true
-                    enroll_options+=(--wipe-slot=tpm2)
-                ;;
-            esac
-        else
+
+        if [[ ! -t 0 ]]; then
             common::summary 'Existing setup preserved. Rerun in a terminal to repair or replace it.'
+
             return 0
         fi
-    fi
-    [[ ! -L "$config" ]] || common::die "Refusing a symlink: $config"
-    if [[ -e "$config" ]]; then
-        case "$(<"$config")" in
-            'add_dracutmodules+=" systemd crypt tpm2-tss "'|\
-            'add_dracutmodules+=" systemd crypt systemd-cryptsetup tpm2-tss "') ;;
-            *) common::die "Refusing to overwrite unmanaged $config" ;;
+
+        choice="$(tpm::choose 'Keep current setup' 'Keep enrollment and repair configuration' "Add another TPM enrollment $policy (keep existing slots)")" ||
+            common::die 'Setup cancelled.'
+
+        case "$choice" in
+            1)
+                common::summary 'Existing TPM enrollment, crypttab, and dracut settings preserved'
+
+                return 0
+            ;;
+
+            2) enroll=false ;;
         esac
     fi
-    common::step 'Backing up the current configuration...'
-    cmp -s /etc/crypttab "$TEMP_DIR/crypttab.original" ||
-        common::die 'Crypttab changed during setup. Rerun to inspect the current configuration.'
-    backup="$(mktemp -d /root/tpm-setup-backup.XXXXXXXX)"
-    cp -a /etc/crypttab "$backup/crypttab"
-    [[ ! -e "$config" ]] || cp -a "$config" "$backup/dracut.conf"
-    cryptsetup luksHeaderBackup "$device" --header-backup-file "$backup/luks-header.img"
-    common::detail "Configuration and LUKS header backups: $backup"
+
+    tpm::check_generator
+
+    if tpm::needs_initramfs "$uuid"; then
+        rebuild_initramfs=true
+        tpm::check_dracut_modules
+        command -v unshare >/dev/null 2>&1 || common::die 'unshare is required to build the images without changing live crypttab.'
+        [[ ! -L "$config" && ( ! -e "$config" || -f "$config" ) ]] ||
+            common::die "Expected a regular dracut configuration file: $config"
+
+        if [[ -e "$config" ]]; then
+            case "$(<"$config")" in
+                'add_dracutmodules+=" systemd crypt tpm2-tss "'|\
+                'add_dracutmodules+=" systemd crypt systemd-cryptsetup tpm2-tss "') ;;
+
+                *) common::die "Refusing to overwrite unmanaged $config" ;;
+            esac
+        fi
+
+        tpm::find_boot_images /boot /lib/modules "$(uname -r)"
+        tpm::check_boot_references /boot "$uuid"
+    else
+        common::detail 'TPM unlock for this volume uses the system crypttab.'
+    fi
+
+    common::step 'Backing up the current configuration and boot images...'
+    tpm::assert_unchanged "$crypttab" "$TEMP_DIR/crypttab.original"
+    BACKUP_DIR="$(mktemp -d /root/tpm-setup-backup.XXXXXXXX)"
+    cp -a -- "$TEMP_DIR/crypttab.original" "$BACKUP_DIR/crypttab"
+
+    if [[ "$rebuild_initramfs" == true ]]; then
+        [[ ! -e "$config" ]] || cp -a -- "$config" "$BACKUP_DIR/dracut.conf"
+
+        for image in "${BOOT_IMAGES[@]}"; do
+            cp -a -- "$image" "$BACKUP_DIR/${image##*/}"
+        done
+    fi
+
+    cryptsetup luksHeaderBackup "$device" --header-backup-file "$BACKUP_DIR/luks-header.img"
+    common::detail "Configuration, LUKS header and any replaced boot images are backed up in: $BACKUP_DIR"
+
+    if [[ "$rebuild_initramfs" == true ]]; then
+        tpm::stage_boot_images /boot "$device" "$uuid"
+
+        for image in "${BOOT_IMAGES[@]}"; do
+            tpm::assert_unchanged "$image" "$BACKUP_DIR/${image##*/}"
+        done
+
+        tpm::assert_unchanged "$config" "$BACKUP_DIR/dracut.conf"
+    fi
+
+    tpm::assert_unchanged "$crypttab" "$BACKUP_DIR/crypttab"
+
+    CHANGES_STARTED=true
+
     if [[ "$enroll" == false ]]; then
         common::detail 'Existing TPM enrollment retained, including its PCR/PIN policy.'
     else
         common::step "Enrolling TPM2 $policy..."
-        systemd-cryptenroll "--tpm2-device=$TPM_DEVICE" "${enroll_options[@]}" "$device"
+        systemd-cryptenroll "--tpm2-device=$TPM_DEVICE" "${enroll_options[@]}" "$device" ||
+            common::die "TPM enrollment failed. Boot files were not published. Backups: $BACKUP_DIR"
     fi
-    cmp -s /etc/crypttab "$TEMP_DIR/crypttab.original" ||
-        common::die "Crypttab changed during enrollment. Boot configuration was not written. Backups: $backup"
-    if ! cmp -s /etc/crypttab "$TEMP_DIR/crypttab"; then
+
+    tpm::assert_unchanged "$crypttab" "$BACKUP_DIR/crypttab"
+
+    if [[ "$CRYPTTAB_CHANGED" == true ]]; then
         common::step 'Updating the selected crypttab entry...'
-        cp -a /etc/crypttab "$TEMP_DIR/crypttab.new"
-        cat "$TEMP_DIR/crypttab" > "$TEMP_DIR/crypttab.new"
-        mv -f -- "$TEMP_DIR/crypttab.new" /etc/crypttab
+        cp -a -- "$BACKUP_DIR/crypttab" "$TEMP_DIR/crypttab.new"
+        cat -- "$TEMP_DIR/crypttab" > "$TEMP_DIR/crypttab.new"
+        mv -fT -- "$TEMP_DIR/crypttab.new" "$crypttab" ||
+            common::die "Could not publish $crypttab. Backups: $BACKUP_DIR"
     fi
-    install -d -m 0755 /etc/dracut.conf.d
-    printf 'add_dracutmodules+=" %s "\n' "$DRACUT_MODULES" > "$TEMP_DIR/dracut.conf"
-    if ! cmp -s "$TEMP_DIR/dracut.conf" "$config"; then
-        common::step 'Configuring dracut TPM support...'
-        chmod 0644 "$TEMP_DIR/dracut.conf"
-        mv -f -- "$TEMP_DIR/dracut.conf" "$config"
+
+    if [[ "$rebuild_initramfs" == true ]]; then
+        tpm::assert_unchanged "$config" "$BACKUP_DIR/dracut.conf"
+        [[ -d "${config%/*}" ]] || install -d -m 0755 -- "${config%/*}"
+        printf 'add_dracutmodules+=" %s "\n' "${DRACUT_MODULES[*]}" > "$TEMP_DIR/dracut.conf"
+
+        if ! cmp -s -- "$TEMP_DIR/dracut.conf" "$config"; then
+            chmod 0644 "$TEMP_DIR/dracut.conf"
+            mv -fT -- "$TEMP_DIR/dracut.conf" "$config" ||
+                common::die "Could not publish $config. Backups: $BACKUP_DIR"
+        fi
+
+        common::step 'Publishing the verified boot images...'
+        tpm::publish_boot_images
     fi
-    common::step 'Regenerating dracut images for all installed kernels...'
-    if ! dracut --regenerate-all --force; then
-        common::die "Dracut failed. Configuration/enrollment remain in place; fix and rerun before rebooting. Backups: $backup"
-    fi
-    common::step 'Verifying the rebuilt initramfs...'
-    if ! tpm::initramfs_ready "$device" "$uuid"; then
-        common::die "Could not verify TPM modules and crypttab in the running kernel initramfs. Check dracut configuration before rebooting. Backups: $backup"
-    fi
-    common::step 'Caveats'
+
     common::detail 'Keep your working LUKS passphrase/recovery key and verify unlocking on the next reboot.'
     common::summary "TPM setup complete for $device"
 }
