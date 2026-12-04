@@ -247,18 +247,17 @@ function Test-SettingsEquivalent {
 
 try {
     if ($Help) {
-        Write-Step 'Usage: ./Install-PowerShell7.ps1 [options]'
-        Write-Detail 'Install or upgrade stable PowerShell 7 and configure shell defaults for your user.'
-        Write-Detail 'Starts in Windows PowerShell 5.1; switches to PowerShell 7 for configuration.'
-        Write-Detail 'Requests administrator privileges before making changes.'
-        Write-Detail 'Prefers Windows sudo in inline mode; otherwise opens an administrator window.'
-        Write-Detail 'Configures Windows Terminal, VS Code, VS Code Insiders, and VSCodium when detected.'
-        Write-Detail 'Includes editor profiles, task shells, and the PowerShell extension.'
-        Write-Detail '-SettingsPath <path>        Target a specific Windows Terminal settings file.'
-        Write-Detail '-VSCodeSettingsPath <path>  Target a specific editor settings file.'
-        Write-Detail '-SkipInstall                Configure an existing PowerShell 7 installation.'
-        Write-Detail '-Help                       Show usage.'
-        Write-Detail 'Explicit powershell.exe calls and project or remote shell overrides remain independent.'
+        Write-Usage -Synopsis './Install-PowerShell7.ps1 [options]' -Description 'Install or upgrade stable PowerShell 7 and configure shell defaults.' -Options ([ordered]@{
+            '-SettingsPath <path>' = 'Target a specific Windows Terminal settings file.'
+            '-VSCodeSettingsPath <path>' = 'Target a specific editor settings file.'
+            '-SkipInstall' = 'Configure an existing PowerShell 7 installation.'
+            '-Help' = 'Show this help.'
+        })
+        Write-Detail ''
+        Write-Detail 'Starts in Windows PowerShell 5.1 and requests administrator approval.'
+        Write-Detail 'Uses inline sudo if available, or opens an administrator window.'
+        Write-Detail 'Configures Windows Terminal and detected VS Code-family editors.'
+        Write-Detail 'Project, remote, and explicit powershell.exe overrides still apply.'
         return
     }
 
@@ -304,11 +303,11 @@ try {
         Write-AtomicText -Path $change.Path -Content $change.Content
         Write-Detail $change.Path
     }
-    Write-Step 'Caveats'
+    Write-Step 'Next step'
     Write-Detail 'Restart Windows Terminal and VS Code, then open a new terminal.'
     Write-Detail 'Project settings and explicit powershell.exe calls can still select another shell.'
     if ($changes.Count -eq 0) {
-        Write-Summary 'PowerShell 7 is already the default. No profile changes needed.'
+        Write-Outcome 'Unchanged' 'PowerShell 7 was already the default in the detected settings.'
     } else {
         Write-Summary "PowerShell 7 defaults updated in $($changes.Count) terminal and editor settings files."
     }

@@ -4,9 +4,8 @@ function Write-TerminalMessage {
     param(
         [string]$Prefix,
         [string]$Message,
-        [ValidateSet('Blue', 'Yellow', 'Red')]
-        [string]$Color = 'Blue',
-        [switch]$BoldMessage,
+        [ValidateSet('Default', 'Cyan', 'Green', 'Yellow', 'Red')]
+        [string]$Color = 'Default',
         [switch]$StandardError
     )
 
@@ -17,11 +16,9 @@ function Write-TerminalMessage {
     $stream = if ($StandardError) { [Console]::Error } else { [Console]::Out }
     if ($useColor -and ($Host.UI.SupportsVirtualTerminal -or $forceColor)) {
         $escape = [char]27
-        $colorCode = @{ Blue = 34; Yellow = 33; Red = 31 }[$Color]
-        $reset = "${escape}[0m"
-        $body = if ($BoldMessage) { "${escape}[1m$Message$reset" } else { $Message }
-        $stream.WriteLine("${escape}[${colorCode}m$Prefix$reset $body")
-    } elseif ($useColor) {
+        $style = @{ Default = '1'; Cyan = '1;36'; Green = '1;32'; Yellow = '1;33'; Red = '1;31' }[$Color]
+        $stream.WriteLine("${escape}[${style}m$Prefix${escape}[0m $Message")
+    } elseif ($useColor -and $Color -ne 'Default') {
         $originalColor = [Console]::ForegroundColor
         try {
             [Console]::ForegroundColor = [ConsoleColor]$Color
@@ -36,67 +33,131 @@ function Write-TerminalMessage {
 }
 
 function Write-Step {
-    param([string]$Message)
-    Write-TerminalMessage -Prefix '==>' -Message $Message -BoldMessage
+    param([string]$Message, [switch]$StandardError)
+    Write-TerminalMessage -Prefix '==>' -Message $Message -Color Cyan -StandardError:$StandardError
 }
 
 function Write-Detail {
-    param([string]$Message)
-    [Console]::Out.WriteLine($Message)
+    param([string]$Message, [switch]$StandardError)
+    $stream = if ($StandardError) { [Console]::Error } else { [Console]::Out }
+    foreach ($line in ($Message -split '\r\n|\n|\r')) {
+        if ($line.Length) { $stream.WriteLine("    $line") } else { $stream.WriteLine() }
+    }
+}
+
+function Write-ReviewField {
+    param([string]$Label, [string]$Value)
+    [Console]::Error.WriteLine(('    {0,-11}  {1}' -f $Label, $Value))
+}
+
+function Write-Usage {
+    param([string]$Synopsis, [string]$Description, [System.Collections.IDictionary]$Options)
+    $width = 0
+    foreach ($option in $Options.Keys) { $width = [Math]::Max($width, $option.Length) }
+    [Console]::Out.WriteLine("Usage: $Synopsis")
+    [Console]::Out.WriteLine()
+    [Console]::Out.WriteLine($Description)
+    [Console]::Out.WriteLine()
+    [Console]::Out.WriteLine('Options:')
+    foreach ($option in $Options.Keys) {
+        [Console]::Out.WriteLine("  $($option.PadRight($width))  $($Options[$option])")
+    }
 }
 
 function Write-Summary {
     param([string]$Message)
+    Write-TerminalMessage -Prefix '    Finished' -Message $Message -Color Green
+}
 
-    Write-Step 'Summary'
-    Write-Detail "$([char]::ConvertFromUtf32(0x1F4E6))  $Message"
+function Write-Outcome {
+    param([string]$Status, [string]$Message, [switch]$StandardError)
+    Write-TerminalMessage -Prefix "    $Status" -Message $Message -StandardError:$StandardError
 }
 
 function Write-Caution {
     param([string]$Message)
-    Write-TerminalMessage -Prefix 'Warning:' -Message $Message -Color Yellow -StandardError
+    Write-TerminalMessage -Prefix 'warning:' -Message $Message -Color Yellow -StandardError
 }
 
 function Write-Failure {
     param([string]$Message)
-    Write-TerminalMessage -Prefix 'Error:' -Message $Message -Color Red -StandardError
+    Write-TerminalMessage -Prefix 'error:' -Message $Message -Color Red -StandardError
+}
+
+function Assert-PromptTerminal {
+    param([string]$Hint)
+    if ([Console]::IsInputRedirected -or [Console]::IsErrorRedirected -or -not [Environment]::UserInteractive) {
+        throw "Interactive prompts need terminal stdin and stderr. $Hint"
+    }
+}
+
+function Read-TerminalAnswer {
+    param([string]$Prompt)
+    [Console]::Error.Write("    $Prompt")
+    $answer = [System.Text.StringBuilder]::new()
+    while ($true) {
+        $key = [Console]::ReadKey($true)
+        if ($key.Key -eq [ConsoleKey]::Enter) {
+            [Console]::Error.WriteLine()
+            return $answer.ToString()
+        }
+        if (($key.Modifiers -band [ConsoleModifiers]::Control) -and $key.Key -in @('D', 'Z')) {
+            [Console]::Error.WriteLine()
+            throw 'Input ended before the prompt was answered. No changes were applied.'
+        }
+        if ($key.Key -eq [ConsoleKey]::Backspace) {
+            if ($answer.Length) {
+                $answer.Length--
+                [Console]::Error.Write("`b `b")
+            }
+        } elseif ([int]$key.KeyChar -ge 32 -and [int]$key.KeyChar -le 126) {
+            [void]$answer.Append($key.KeyChar)
+            [Console]::Error.Write($key.KeyChar)
+        }
+    }
 }
 
 function Read-MenuChoice {
-    param(
-        [string]$Title,
-        [ValidateCount(1, 9)]
-        [string[]]$Options,
-        [ValidateRange(0, 8)]
-        [int]$DefaultIndex = 0
-    )
+    param([string]$Title, [ValidateCount(1, 9)][string[]]$Options)
 
-    if ($DefaultIndex -ge $Options.Count) { throw 'The default selection is outside the menu options.' }
-    if ([Console]::IsInputRedirected -or -not [Environment]::UserInteractive) {
-        throw 'Interactive selection requires a terminal. Supply explicit script arguments instead.'
-    }
-    Write-Step $Title
+    Assert-PromptTerminal 'Supply an explicit preset with -Flavor to skip selection.'
+    Write-Step $Title -StandardError
     for ($index = 0; $index -lt $Options.Count; $index++) {
-        $suffix = if ($index -eq $DefaultIndex) { ' (default)' } else { '' }
-        Write-Detail "  $($index + 1)) $($Options[$index])$suffix"
+        Write-Detail "$($index + 1)) $($Options[$index])" -StandardError
     }
-    Write-Detail 'Enter for the default; Esc or Q to cancel.'
+    Write-Detail 'q) Quit' -StandardError
+    [Console]::Error.WriteLine()
+
     while ($true) {
-        $key = [Console]::ReadKey($true)
-        if ($key.Key -eq [ConsoleKey]::Escape -or $key.KeyChar -in @('q', 'Q')) {
-            Write-Detail 'Cancelled. No settings changed.'
+        $answer = Read-TerminalAnswer 'Choice (then Enter): '
+        if ($answer -eq 'q') {
+            Write-Outcome 'Cancelled' 'No settings changed.' -StandardError
             return
         }
-        $number = 0
-        if ($key.Key -eq [ConsoleKey]::Enter) {
-            $index = $DefaultIndex
-        } elseif ([int]::TryParse([string]$key.KeyChar, [ref]$number) -and $number -ge 1 -and $number -le $Options.Count) {
-            $index = $number - 1
-        } else {
-            continue
+        if ($answer -cmatch '^[1-9]$' -and [int]$answer -le $Options.Count) {
+            return ([int]$answer - 1)
         }
-        Write-Detail "Selected: $($Options[$index])"
-        return $index
+        Write-Caution 'Enter one of the listed choices.'
+    }
+}
+
+function Confirm-SettingsChange {
+    param([switch]$Yes)
+
+    if ($Yes) { return $true }
+    Assert-PromptTerminal 'Use -Yes to apply without prompting.'
+    # The menu and confirmation use the same console key queue, with no line buffer.
+    while ([Console]::KeyAvailable) { [void][Console]::ReadKey($true) }
+    [Console]::Error.WriteLine()
+
+    while ($true) {
+        $answer = Read-TerminalAnswer 'Apply changes? [y/N] '
+        if ($answer -in @('y', 'yes')) { return $true }
+        if ($answer -in @('', 'n', 'no')) {
+            Write-Outcome 'Cancelled' 'No settings changed.' -StandardError
+            return $false
+        }
+        Write-Caution 'Enter y or n.'
     }
 }
 

@@ -7,6 +7,7 @@ param(
     [string]$ThemeDirectory = (Join-Path $HOME '.poshthemes'),
     [switch]$InstallFont,
     [switch]$Remove,
+    [switch]$Yes,
     [switch]$Help
 )
 
@@ -15,14 +16,16 @@ $ErrorActionPreference = 'Stop'
 
 try {
     if ($Help) {
-        Write-Step 'Usage: ./Install-OhMyPosh.ps1 [options]'
-        Write-Detail '-Flavor <name>         catppuccin, frappe, latte, macchiato, mocha; default: catppuccin.'
-        Write-Detail '-InstallFont           Install the latest Cascadia Mono Nerd Font and configure Windows Terminal.'
-        Write-Detail '-SettingsPath <path>   Use a specific Windows Terminal settings file.'
-        Write-Detail '-ProfilePath <path>    Use a specific PowerShell profile.'
-        Write-Detail '-ThemeDirectory <dir>  Store downloaded themes in this directory.'
-        Write-Detail '-Remove                Restore the original profile and any terminal settings snapshot.'
-        Write-Detail '-Help                  Show usage.'
+        Write-Usage -Synopsis './Install-OhMyPosh.ps1 [options]' -Description 'Set up a Catppuccin prompt for PowerShell.' -Options ([ordered]@{
+            '-Flavor <name>' = 'catppuccin, frappe, latte, macchiato, or mocha (default: catppuccin).'
+            '-InstallFont' = 'Install Cascadia Mono Nerd Font and configure Windows Terminal.'
+            '-SettingsPath <path>' = 'Use a specific Windows Terminal settings file.'
+            '-ProfilePath <path>' = 'Use a specific PowerShell profile.'
+            '-ThemeDirectory <dir>' = 'Store downloaded themes in this directory.'
+            '-Remove' = 'Restore the original profile and any terminal settings snapshot.'
+            '-Yes' = 'Skip confirmation when restoring with -Remove.'
+            '-Help' = 'Show this help.'
+        })
         return
     }
 
@@ -31,15 +34,22 @@ try {
     $ThemeDirectory = Resolve-FilePath -Path $ThemeDirectory
 
     if ($Remove) {
-        Write-Step 'Restoring PowerShell profile'
-        Write-Caution 'Restoring snapshots also reverts edits made after the initial setup.'
-        Restore-OriginalFile -Path $ProfilePath
         $terminalPath = Resolve-TerminalSettingsPath -Path $SettingsPath -Optional
-        if ($terminalPath -and (Test-Path -LiteralPath "$terminalPath.dotfiles.bak")) {
+        $restoreTerminal = $terminalPath -and (Test-Path -LiteralPath "$terminalPath.dotfiles.bak" -PathType Leaf)
+        Write-Step 'Review proposed changes' -StandardError
+        Write-ReviewField 'Profile' $ProfilePath
+        if ($restoreTerminal) { Write-ReviewField 'Terminal' $terminalPath }
+        Write-ReviewField 'Action' 'Restore original snapshots'
+        Write-Caution 'Restoring snapshots also reverts edits made after the initial setup.'
+        if (-not (Confirm-SettingsChange -Yes:$Yes)) { return }
+
+        Write-Step 'Restoring PowerShell profile'
+        Restore-OriginalFile -Path $ProfilePath
+        if ($restoreTerminal) {
             Write-Step 'Restoring Windows Terminal settings'
             Restore-OriginalFile -Path $terminalPath
         }
-        Write-Step 'Caveats'
+        Write-Step 'Next step'
         Write-Detail 'Oh My Posh, installed fonts, and downloaded themes remain available.'
         Write-Summary 'Original configuration restored'
         return
@@ -113,7 +123,7 @@ try {
     if ($updatedContent -cne $profileContent) {
         Write-AtomicText -Path $ProfilePath -Content $updatedContent
     }
-    Write-Step 'Caveats'
+    Write-Step 'Next step'
     Write-Detail 'Open a new PowerShell session to load your prompt.'
     Write-Summary 'Oh My Posh configured'
 } catch {

@@ -3,6 +3,7 @@ param(
     [string]$Flavor,
     [string]$SettingsPath,
     [switch]$Remove,
+    [switch]$Yes,
     [switch]$Help
 )
 
@@ -11,21 +12,27 @@ $ErrorActionPreference = 'Stop'
 
 try {
     if ($Help) {
-        Write-Step 'Usage: ./Install-CatppuccinWindowsTerminal.ps1 [options]'
-        Write-Detail '-Flavor <names>       Comma-separated frappe, latte, macchiato, mocha, or all.'
-        Write-Detail '-SettingsPath <path>  Use a specific Windows Terminal settings file.'
-        Write-Detail '-Remove               Restore the original terminal settings snapshot.'
-        Write-Detail '-Help                 Show usage.'
-        Write-Detail 'Examples: ./Install-CatppuccinWindowsTerminal.ps1 -Flavor frappe'
-        Write-Detail '          ./Install-CatppuccinWindowsTerminal.ps1 -Flavor all'
+        Write-Usage -Synopsis './Install-CatppuccinWindowsTerminal.ps1 [options]' -Description 'Install Catppuccin presets for Windows Terminal.' -Options ([ordered]@{
+            '-Flavor <names>' = 'Comma-separated frappe, latte, macchiato, mocha, or all.'
+            '-SettingsPath <path>' = 'Use a specific Windows Terminal settings file.'
+            '-Remove' = 'Restore the original terminal settings snapshot.'
+            '-Yes' = 'Apply without confirmation.'
+            '-Help' = 'Show this help.'
+        })
+        Write-Detail ''
+        Write-Detail 'Without a terminal, pass -Flavor and -Yes to install presets.'
         return
     }
 
     Assert-PowerShellVersion
     if ($Remove) {
         $SettingsPath = Resolve-TerminalSettingsPath -Path $SettingsPath
-        Write-Step 'Restoring Windows Terminal settings'
+        Write-Step 'Review proposed changes' -StandardError
+        Write-ReviewField 'Settings' $SettingsPath
+        Write-ReviewField 'Action' 'Restore original snapshot'
         Write-Caution 'Restoring the shared snapshot also reverts later terminal settings edits.'
+        if (-not (Confirm-SettingsChange -Yes:$Yes)) { return }
+        Write-Step 'Restoring Windows Terminal settings'
         Restore-OriginalFile -Path $SettingsPath
         Write-Summary 'Windows Terminal settings restored'
         return
@@ -41,7 +48,7 @@ try {
     if (-not $PSBoundParameters.ContainsKey('Flavor')) {
         $options = @($availableFlavors) + 'all'
         $labels = @($flavorLabels.Values) + 'All presets'
-        $selection = Read-MenuChoice -Title 'Choose a Catppuccin color preset' -Options $labels -DefaultIndex 4
+        $selection = Read-MenuChoice -Title 'Select a Catppuccin preset' -Options $labels
         if ($null -eq $selection) { return }
         $Flavor = $options[$selection]
     }
@@ -56,6 +63,12 @@ try {
     }
 
     $SettingsPath = Resolve-TerminalSettingsPath -Path $SettingsPath
+    Write-Step 'Review proposed changes' -StandardError
+    Write-ReviewField 'Settings' $SettingsPath
+    Write-ReviewField 'Presets' (($selectedFlavors | ForEach-Object { $flavorLabels[$_] }) -join ', ')
+    Write-ReviewField 'Action' 'Add missing themes and color schemes'
+    if (-not (Confirm-SettingsChange -Yes:$Yes)) { return }
+
     Write-Step 'Installing Catppuccin for Windows Terminal'
     $settings = Read-Settings -Path $SettingsPath
     foreach ($property in @('themes', 'schemes')) {
@@ -88,13 +101,14 @@ try {
     if ($addedCount -gt 0) {
         Save-OriginalFile -Path $SettingsPath
         Write-AtomicText -Path $SettingsPath -Content ($settings | ConvertTo-Json -Depth 100)
-        $summary = "Installed $addedCount theme and color scheme entries"
-    } else {
-        $summary = 'All selected themes and color schemes are already installed'
     }
-    Write-Step 'Caveats'
-    Write-Detail 'Choose a Catppuccin color scheme in Windows Terminal Settings > Profiles > Appearance.'
-    Write-Summary $summary
+    Write-Step 'Next step'
+    Write-Detail 'Choose a Catppuccin color scheme under Settings > Profiles > Appearance.'
+    if ($addedCount -gt 0) {
+        Write-Summary "Installed $addedCount theme and color scheme entries"
+    } else {
+        Write-Outcome 'Unchanged' 'All selected themes and color schemes are already installed.'
+    }
 } catch {
     Write-Failure $_.Exception.Message
     exit 1
