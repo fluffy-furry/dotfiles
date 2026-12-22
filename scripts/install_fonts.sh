@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-source "$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)/common.sh"
+source "$(CDPATH= cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)/../lib/setup.sh"
 
-(( BASH_VERSINFO[0] >= 4 )) || common::die 'install_fonts.sh requires Bash 4 or newer.'
+(( BASH_VERSINFO[0] >= 4 )) || cli::die 'install_fonts.sh requires Bash 4 or newer.'
 
 SCOPE=""
 EMOJI_CONFIG=true
@@ -13,56 +13,34 @@ FONTCONFIG_ROOT=""
 APPLE_CONFIG_NAME="99-dotfiles-apple-color-emoji.conf"
 APPLE_CONFIG_MARKER="Managed by install_fonts.sh; local changes will be replaced."
 
-declare -a FONT_IDS=()
+source "$LIB_DIR/font_catalog.sh"
+source "$LIB_DIR/download.sh"
+
 declare -a SELECTED_FONTS=()
 declare -a COLLECTED_FILES=()
 declare -a INSTALLED_DIRS=()
-
-declare -A FONT_LABEL=()
-declare -A FONT_REPOSITORY=()
-declare -A FONT_ASSET=()
-declare -A FONT_GLOB=()
-declare -A FONT_DESTINATION=()
 declare -A SELECTED_FONT_SET=()
 
-fonts::register() {
-    local id="$1"
-
-    FONT_IDS+=("$id")
-    FONT_LABEL["$id"]="$2"
-    FONT_REPOSITORY["$id"]="$3"
-    FONT_ASSET["$id"]="$4"
-    FONT_GLOB["$id"]="$5"
-    FONT_DESTINATION["$id"]="$6"
-}
-
-fonts::register_catalog() {
-    fonts::register jetbrains-mono 'JetBrainsMono Nerd Font' 'ryanoasis/nerd-fonts' \
-        'JetBrainsMono.tar.xz' 'JetBrainsMonoNerdFont-*.ttf' 'JetBrainsMonoNerd'
-
-    fonts::register sf-mono 'SF Mono Nerd Font' 'fluffy-flufff/SF-Mono-Nerd-Font' \
-        'SFMonoNerdFont.tar.xz' 'SFMonoNerdFont-*.otf' 'SFMonoNerdFont'
-
-    fonts::register sf-mono-terminal 'SF Mono Terminal Nerd Font' 'fluffy-flufff/SF-Mono-Nerd-Font' \
-        'SFMonoTerminalNerdFont.tar.xz' 'SFMonoTerminalNerdFont-*.ttf' 'SFMonoTerminalNerdFont'
-
-    fonts::register apple-emoji 'Apple Color Emoji' 'samuelngs/apple-emoji-ttf' \
-        'AppleColorEmoji-Linux.ttf' 'AppleColorEmoji-Linux.ttf' 'AppleColorEmoji'
-}
-
 fonts::list() {
-    local id
+    local id label
 
-    common::step 'Available fonts (latest stable release)'
+    cli::start 'Available fonts'
+    cli::detail 'Latest stable releases'
 
     for id in "${FONT_IDS[@]}"; do
-        printf '    %-16s  %s\n    %-16s  %s\n' \
-            "$id" "${FONT_LABEL[$id]}" '' "${FONT_REPOSITORY[$id]}"
+        if cli::terminal && (( UI_WIDTH < 56 )); then
+            cli::paint '1;36' "  $id"
+            printf '\n    %s\n    %s\n' "${FONT_LABEL[$id]}" "${FONT_REPOSITORY[$id]}"
+        else
+            printf -v label '  %-16s' "$id"
+            cli::paint '1;36' "$label"
+            printf '  %s\n%20s%s\n' "${FONT_LABEL[$id]}" '' "${FONT_REPOSITORY[$id]}"
+        fi
     done
 }
 
 fonts::usage() {
-    common::usage './install_fonts.sh [options] FONT...' \
+    cli::usage './scripts/install_fonts.sh [options] FONT...' \
         $'Install fonts from the catalog.\nUse all for every family or sf-mono for both SF Mono families.' \
         '    --user'           'install for the current user (default)' \
         '    --system'         'install system-wide' \
@@ -72,7 +50,7 @@ fonts::usage() {
 }
 
 fonts::usage_error() {
-    common::error "$*"
+    cli::error "$*"
     printf '\n' >&2
     fonts::usage >&2
 
@@ -171,7 +149,7 @@ fonts::check_requirements() {
 
     for command_name in "${commands[@]}"; do
         command -v "$command_name" >/dev/null 2>&1 ||
-            common::die "Missing required command: $command_name"
+            cli::die "Missing required command: $command_name"
     done
 }
 
@@ -193,8 +171,8 @@ fonts::xdg_home() {
         return
     fi
 
-    [[ -z "$directory" ]] || common::warn "Ignoring relative $variable: $directory"
-    [[ "${HOME:-}" == /* ]] || common::die "HOME must be absolute when $variable is not set."
+    [[ -z "$directory" ]] || cli::warn "Ignoring relative $variable: $directory"
+    [[ "${HOME:-}" == /* ]] || cli::die "HOME must be absolute when $variable is not set."
 
     printf '%s/%s\n' "$HOME" "$fallback"
 }
@@ -203,13 +181,14 @@ fonts::resolve_paths() {
     if [[ "$SCOPE" == "system" ]]; then
         INSTALL_ROOT="/usr/local/share/fonts"
         FONTCONFIG_ROOT="/etc/fonts/conf.d"
-        common::step "System-wide install selected. Privileged writes will use sudo when needed."
+        cli::field 'Scope' 'System-wide'
+        cli::detail 'Privileged writes will use sudo when needed.'
 
         return
     fi
 
     if [[ "$EUID" -eq 0 ]]; then
-        common::die "Refusing a user install as root. Use --system for a system install."
+        cli::die "Refusing a user install as root. Use --system for a system install."
     fi
 
     INSTALL_ROOT="$(fonts::xdg_home XDG_DATA_HOME '.local/share')/fonts"
@@ -218,14 +197,14 @@ fonts::resolve_paths() {
         FONTCONFIG_ROOT="$(fonts::xdg_home XDG_CONFIG_HOME '.config')/fontconfig/conf.d"
     fi
 
-    common::step "User install selected."
+    cli::field 'Scope' 'Current user'
 }
 
 fonts::create_temp_dir() {
     local temp_root="${TMPDIR:-/tmp}"
 
     if [[ "$temp_root" != /* || ! -d "$temp_root" ]]; then
-        common::warn "Ignoring unusable TMPDIR: $temp_root"
+        cli::warn "Ignoring unusable TMPDIR: $temp_root"
         temp_root="/tmp"
     fi
 
@@ -233,9 +212,9 @@ fonts::create_temp_dir() {
     temp_root="${temp_root:-/tmp}"
 
     TEMP_DIR="$(mktemp -d "$temp_root/dotfiles-fonts.XXXXXXXX")" ||
-        common::die "Could not create a temporary directory under $temp_root."
+        cli::die "Could not create a temporary directory under $temp_root."
     [[ "$TEMP_DIR" == "$temp_root"/dotfiles-fonts.* ]] ||
-        common::die "Unexpected temporary directory: $TEMP_DIR"
+        cli::die "Unexpected temporary directory: $TEMP_DIR"
 
     trap 'rm -rf -- "$TEMP_DIR"' EXIT
     trap 'exit 130' INT
@@ -258,15 +237,15 @@ fonts::verify_font_file() {
     local expected_family="${FONT_LABEL[$id]}"
     local reported_families
 
-    [[ -s "$font_file" ]] || common::die "Downloaded font is empty: ${font_file##*/}"
+    [[ -s "$font_file" ]] || cli::die "Downloaded font is empty: ${font_file##*/}"
 
     reported_families="$(fc-scan --format='%{family}\n' "$font_file")" ||
-        common::die "Could not read font metadata from ${font_file##*/}."
+        cli::die "Could not read font metadata from ${font_file##*/}."
 
     reported_families="${reported_families//$'\n'/,}"
 
     [[ ",$reported_families," == *",$expected_family,"* ]] ||
-        common::die "Unexpected family in ${font_file##*/}: ${reported_families:-unknown}"
+        cli::die "Unexpected family in ${font_file##*/}: ${reported_families:-unknown}"
 }
 
 fonts::prepare() {
@@ -284,37 +263,36 @@ fonts::prepare() {
         payload="$TEMP_DIR/$id-$asset"
     fi
 
-    common::step "Downloading the latest ${FONT_LABEL[$id]} release asset..."
+    cli::step "Downloading ${FONT_LABEL[$id]}"
     common::curl_https "$download_url" --output "$payload" ||
-        common::die "Download failed: $asset"
+        cli::die "Download failed: $asset"
 
     if [[ "$asset" == *.tar.xz ]]; then
         tar --extract --xz --file="$payload" --directory="$stage_dir" \
             --no-same-owner --no-same-permissions ||
-            common::die "Could not extract the ${FONT_LABEL[$id]} archive."
+            cli::die "Could not extract the ${FONT_LABEL[$id]} archive."
     fi
 
     find "$stage_dir" -type f -name "${FONT_GLOB[$id]}" -print0 > "$TEMP_DIR/$id.files" ||
-        common::die "Could not list the staged ${FONT_LABEL[$id]} files."
+        cli::die "Could not list the staged ${FONT_LABEL[$id]} files."
 
     fonts::collect_files "$id"
 
     if [[ "${#COLLECTED_FILES[@]}" -eq 0 ]]; then
-        common::die "No matching font files were found for ${FONT_LABEL[$id]}."
+        cli::die "No matching font files were found for ${FONT_LABEL[$id]}."
     fi
 
     for font_file in "${COLLECTED_FILES[@]}"; do
         basename="${font_file##*/}"
 
         [[ -z "${basenames[$basename]+seen}" ]] ||
-            common::die "Duplicate font filename in ${FONT_LABEL[$id]}: $basename"
+            cli::die "Duplicate font filename in ${FONT_LABEL[$id]}: $basename"
 
         basenames["$basename"]=true
         fonts::verify_font_file "$id" "$font_file"
     done
 
-    common::detail \
-        "Validated ${#COLLECTED_FILES[@]} ${FONT_LABEL[$id]} font file(s)"
+    cli::success "Validate ${FONT_LABEL[$id]}"
 }
 
 fonts::validate_install_target() {
@@ -322,11 +300,11 @@ fonts::validate_install_target() {
     local destination="$INSTALL_ROOT/${FONT_DESTINATION[$id]}"
 
     if [[ -L "$destination" ]]; then
-        common::die "Refusing to install through a symbolic link: $destination"
+        cli::die "Refusing to install through a symbolic link: $destination"
     fi
 
     if [[ -e "$destination" ]] && [[ ! -d "$destination" ]]; then
-        common::die "Font destination exists but is not a directory: $destination"
+        cli::die "Font destination exists but is not a directory: $destination"
     fi
 }
 
@@ -337,24 +315,23 @@ fonts::install_font() {
     fonts::collect_files "$id"
     fonts::validate_install_target "$id"
 
-    common::step "Installing ${FONT_LABEL[$id]} to $destination..."
+    cli::field 'Install to' "$destination"
     fonts::run_for_scope install -d -m 0755 -- "$destination"
     fonts::run_for_scope install -m 0644 -- "${COLLECTED_FILES[@]}" "$destination/"
 
     INSTALLED_DIRS+=("$destination")
-    common::detail \
-        "Installed ${#COLLECTED_FILES[@]} ${FONT_LABEL[$id]} font file(s)"
+    cli::success "Install ${FONT_LABEL[$id]}"
 }
 
 fonts::validate_apple_config_target() {
     local target="$FONTCONFIG_ROOT/$APPLE_CONFIG_NAME"
 
-    [[ ! -L "$target" ]] || common::die "Refusing to replace a symbolic-link fontconfig fragment: $target"
+    [[ ! -L "$target" ]] || cli::die "Refusing to replace a symbolic-link fontconfig fragment: $target"
     [[ -e "$target" ]] || return 0
-    [[ -f "$target" ]] || common::die "Fontconfig target exists but is not a file: $target"
+    [[ -f "$target" ]] || cli::die "Fontconfig target exists but is not a file: $target"
 
     grep -Fq -- "$APPLE_CONFIG_MARKER" "$target" ||
-        common::die "Refusing to replace an unmanaged fontconfig fragment: $target"
+        cli::die "Refusing to replace an unmanaged fontconfig fragment: $target"
 }
 
 fonts::configure_apple_emoji() {
@@ -395,21 +372,29 @@ fonts::configure_apple_emoji() {
 </fontconfig>
 EOF
 
-    common::step "Installing the Apple Color Emoji fontconfig fragment..."
     fonts::run_for_scope install -d -m 0755 -- "$FONTCONFIG_ROOT"
     fonts::run_for_scope install -m 0644 -- "$source_file" "$target"
-    common::detail "Installed fontconfig fragment at $target"
+    cli::success 'Set Apple Color Emoji as the default'
 }
 
 main() {
     local id
 
-    fonts::register_catalog
     fonts::parse_args "$@"
-
     common::require_linux
+
+    cli::start 'Font installation'
     fonts::resolve_paths
+
+    cli::field 'Fonts' "${SELECTED_FONTS[*]}"
+    cli::field 'Destination' "$INSTALL_ROOT"
+
+    if [[ "$EMOJI_CONFIG" == true ]]; then
+        cli::field 'Fontconfig' "$FONTCONFIG_ROOT/$APPLE_CONFIG_NAME"
+    fi
+
     fonts::check_requirements
+    cli::success 'Check dependencies'
 
     if [[ "$EMOJI_CONFIG" == true ]]; then
         fonts::validate_apple_config_target
@@ -430,12 +415,17 @@ main() {
         fonts::configure_apple_emoji
     fi
 
-    common::step "Refreshing the font cache..."
+    cli::step 'Refreshing the font cache'
     fonts::run_for_scope fc-cache -f "${INSTALLED_DIRS[@]}" >/dev/null ||
-        common::die "Font cache refresh failed."
+        cli::die 'Font cache refresh failed.'
 
-    common::detail "Font cache refreshed"
-    common::summary "Installed ${#SELECTED_FONTS[@]} font family selection(s)"
+    cli::success 'Refresh font cache'
+
+    cli::summary "Font families installed: ${#SELECTED_FONTS[@]}"
+
+    if [[ "${SELECTED_FONTS[*]}" != apple-emoji ]]; then
+        cli::detail 'Select the installed Nerd Font in your terminal profile.'
+    fi
 }
 
 main "$@"

@@ -1,12 +1,13 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-source "$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)/common.sh"
+source "$(CDPATH= cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)/../lib/setup.sh"
 
 run_with_pyenv() {
-    common::exec_as_target bash -lc '
+    # Open fd 3 after sudo. Login messages must not reach pyenv's data stream.
+    common::exec_as_target bash -c 'exec bash -lc "$@" 3>&1 >&2' bash '
         command -v pyenv >/dev/null 2>&1 || export PATH="$HOME/.pyenv/bin:$PATH"
-        "$@"
+        "$@" >&3
     ' bash "$@"
 }
 
@@ -21,14 +22,14 @@ while (( $# )); do
         --rebuild) REBUILD=true ;;
 
         --ida-dir)
-            [[ $# -ge 2 && -n "$2" && "$2" != -* ]] || common::die '--ida-dir requires a directory.'
-            [[ -z "$REQUESTED_IDA_DIR" ]] || common::die '--ida-dir was supplied twice.'
+            [[ $# -ge 2 && -n "$2" && "$2" != -* ]] || cli::die '--ida-dir requires a directory.'
+            [[ -z "$REQUESTED_IDA_DIR" ]] || cli::die '--ida-dir was supplied twice.'
             REQUESTED_IDA_DIR="$2"
             shift
         ;;
 
         --help|-h)
-            common::usage './install_ida_pro_python.sh [options] [version]' \
+            cli::usage './scripts/install_ida_pro_python.sh [options] [version]' \
                 'Build and register Python for IDA Pro (default: latest stable Python 3 in pyenv).' \
                 '-v, --verbose' 'show Python build output' \
                 '    --rebuild' 'rebuild the IDA-specific Python version' \
@@ -37,10 +38,10 @@ while (( $# )); do
             exit 0
         ;;
 
-        -*) common::die "Unknown option: $1" ;;
+        -*) cli::die "Unknown option: $1" ;;
 
         *)
-            [[ -z "$REQUESTED_PYVER" ]] || common::die "Unexpected extra argument: $1"
+            [[ -z "$REQUESTED_PYVER" ]] || cli::die "Unexpected extra argument: $1"
             REQUESTED_PYVER="$1"
         ;;
     esac
@@ -49,21 +50,44 @@ while (( $# )); do
 done
 
 if [[ -n "$REQUESTED_PYVER" && ! "$REQUESTED_PYVER" =~ ^[0-9]+\.[0-9]+(\.[0-9]+)?$ ]]; then
-    common::die "Python version must be a numeric major.minor or major.minor.patch value: $REQUESTED_PYVER"
+    cli::die "Python version must be a numeric major.minor or major.minor.patch value: $REQUESTED_PYVER"
 fi
 
+common::require_linux
 common::require_target_user
 
-run_with_pyenv command -v pyenv >/dev/null || common::die "pyenv not found for $TARGET_USER."
+cli::start 'Python for IDA Pro'
+cli::field 'Python' "${REQUESTED_PYVER:-Latest stable Python 3}"
+cli::field 'IDA search' "${REQUESTED_IDA_DIR:-Automatic}"
+
+if [[ "$REBUILD" == true ]]; then
+    cli::field 'Build' 'Replace the IDA build'
+else
+    cli::field 'Build' 'Reuse a matching version'
+fi
+
+run_with_pyenv command -v pyenv >/dev/null || cli::die "pyenv not found for $TARGET_USER."
+cli::success 'Check pyenv'
 
 PYTHON_SELECTOR="${REQUESTED_PYVER:-3}"
-PYVER="$(run_with_pyenv pyenv install --list | awk -v selected="$PYTHON_SELECTOR" '
-    $1 ~ /^[0-9]+\.[0-9]+\.[0-9]+$/ && ($1 == selected || index($1, selected ".") == 1) { print $1 }
-' | LC_ALL=C sort -V | tail -n 1)" || common::die 'Could not read available versions from pyenv.'
-[[ -n "$PYVER" ]] || common::die "No stable pyenv CPython definition matches $PYTHON_SELECTOR."
+
+PYVER="$(
+    run_with_pyenv pyenv install --list |
+        awk -v selected="$PYTHON_SELECTOR" '
+            $1 ~ /^[0-9]+\.[0-9]+\.[0-9]+$/ && ($1 == selected || index($1, selected ".") == 1) {
+                print $1
+            }
+        ' |
+        LC_ALL=C sort -V |
+        tail -n 1
+)" || cli::die 'Could not read available versions from pyenv.'
+
+[[ -n "$PYVER" ]] || cli::die "No stable pyenv CPython definition matches $PYTHON_SELECTOR."
 
 PYENV_NAME="ida-$PYVER"
-common::step "Resolved Python $PYTHON_SELECTOR to $PYVER (pyenv name: $PYENV_NAME)."
+
+cli::success "Resolve Python $PYTHON_SELECTOR" "$PYVER"
+cli::field 'Pyenv name' "$PYENV_NAME"
 
 IDA_APP=""
 IDA_SWITCH=""
@@ -119,14 +143,22 @@ select_ida_installation() {
 
 if [[ -n "$REQUESTED_IDA_DIR" ]]; then
     IDA_APP="$(common::exec_as_target realpath -e -- "$REQUESTED_IDA_DIR")" ||
-        common::die "IDA directory does not exist: $REQUESTED_IDA_DIR"
-    [[ -d "$IDA_APP" ]] || common::die "Expected an IDA installation directory: $IDA_APP"
+        cli::die "IDA directory does not exist: $REQUESTED_IDA_DIR"
+
+    [[ -d "$IDA_APP" ]] || cli::die "Expected an IDA installation directory: $IDA_APP"
+
     IDA_SWITCH="$(find_ida_switch "$IDA_APP" true)" ||
-        common::die "Expected one executable idapyswitch in $IDA_APP. Pass the installation directory itself."
+        cli::die "Expected one executable idapyswitch in $IDA_APP. Pass the installation directory itself."
 else
-    common::step "Searching for IDA installations..."
+    cli::step 'Searching for IDA installations'
+
     shopt -s nocaseglob nullglob
-    direct_candidates=(/opt/*ida* /usr/local/*ida* "$TARGET_HOME"/.local/*ida* "$TARGET_HOME"/*ida*)
+    direct_candidates=(
+        /opt/*ida*
+        /usr/local/*ida*
+        "$TARGET_HOME"/.local/*ida*
+        "$TARGET_HOME"/*ida*
+    )
     shopt -u nocaseglob nullglob
 
     mapfile -d '' -t nested_candidates < <(
@@ -136,13 +168,13 @@ else
 
     select_ida_installation "${direct_candidates[@]}" "${nested_candidates[@]}"
 
-    [[ -n "$IDA_SWITCH" ]] || common::die 'No executable idapyswitch found under /opt, /usr/local, or home. Use --ida-dir.'
+    [[ -n "$IDA_SWITCH" ]] || cli::die 'No executable idapyswitch found under /opt, /usr/local, or home. Use --ida-dir.'
 fi
 
-common::step "Detected IDA: $IDA_APP"
+cli::field 'IDA path' "$IDA_APP"
 
 PYENV_ROOT="$(run_with_pyenv pyenv root)"
-[[ "$PYENV_ROOT" == /* && "$PYENV_ROOT" != *$'\n'* ]] || common::die "Could not resolve the pyenv root."
+[[ "$PYENV_ROOT" == /* && "$PYENV_ROOT" != *$'\n'* ]] || cli::die "Could not resolve the pyenv root."
 
 VERSIONS_DIR="${PYENV_ROOT%/}/versions"
 PYENV_PFX="$VERSIONS_DIR/$PYENV_NAME"
@@ -158,13 +190,13 @@ cleanup_build() {
         if [[ -e "$BACKUP" || -L "$BACKUP" ]]; then
             if ! common::exec_as_target rm -rf -- "$PYENV_PFX" ||
                 ! common::exec_as_target mv -T -- "$BACKUP" "$PYENV_PFX"; then
-                common::error "Could not restore the previous installation. Its backup is in $BACKUP."
+                cli::error "Could not restore the previous installation. Its backup is in $BACKUP."
 
                 return "$status"
             fi
         elif [[ "$BUILD_STARTED" == true && "$BUILD_READY" == false ]]; then
             if ! common::exec_as_target rm -rf -- "$PYENV_PFX"; then
-                common::error "Could not remove the incomplete installation: $PYENV_PFX"
+                cli::error "Could not remove the incomplete installation: $PYENV_PFX"
 
                 return "$status"
             fi
@@ -178,7 +210,7 @@ if [[ "$REBUILD" == true || ! -d "$PYENV_PFX" ]] ||
     common::exec_as_target test -w "$VERSIONS_DIR"; then
     common::exec_as_target mkdir -p -- "$VERSIONS_DIR"
     common::exec_as_target mkdir -m 700 -- "$BUILD_DIR" ||
-        common::die "Could not start the setup. Check for another run or a previous backup at $BUILD_DIR."
+        cli::die "Could not start the setup. Check for another run or a previous backup at $BUILD_DIR."
 
     trap cleanup_build EXIT
     trap 'exit 129' HUP
@@ -187,15 +219,15 @@ if [[ "$REBUILD" == true || ! -d "$PYENV_PFX" ]] ||
 fi
 
 if [[ -d "$PYENV_PFX" && "$REBUILD" == false ]]; then
-    common::step "Reusing existing IDA-specific pyenv version $PYENV_NAME."
+    cli::step "Reusing $PYENV_NAME"
 else
     if [[ -e "$PYENV_PFX" || -L "$PYENV_PFX" ]]; then
-        [[ "$REBUILD" == true ]] || common::die "$PYENV_PFX already exists. Review it before using --rebuild."
+        [[ "$REBUILD" == true ]] || cli::die "$PYENV_PFX already exists. Review it before using --rebuild."
 
-        common::step "Rebuilding the existing IDA-specific pyenv version $PYENV_NAME."
+        cli::step "Rebuilding $PYENV_NAME"
         common::exec_as_target mv -T -- "$PYENV_PFX" "$BACKUP"
     else
-        common::step "Building Python $PYVER as $PYENV_NAME..."
+        cli::step "Building Python $PYVER as $PYENV_NAME"
     fi
 
     BUILD_STARTED=true
@@ -204,57 +236,70 @@ else
 fi
 
 PYTHON_ABI="${PYVER%.*}"
+
 [[ -d "$PYENV_PFX" && ! -L "$PYENV_PFX" ]] ||
-    common::die "Expected an IDA-specific Python directory at $PYENV_PFX. Rerun with --rebuild."
+    cli::die "Expected an IDA-specific Python directory at $PYENV_PFX. Rerun with --rebuild."
+
 BUILD_ROOT="$(common::exec_as_target realpath -e -- "$PYENV_PFX")" ||
-    common::die "Could not resolve $PYENV_PFX. Rerun with --rebuild."
+    cli::die "Could not resolve $PYENV_PFX. Rerun with --rebuild."
 
 PYTHON_EXE="$(common::exec_as_target realpath -e -- "$BUILD_ROOT/bin/python$PYTHON_ABI")" ||
-    common::die "The Python executable is missing in $PYENV_PFX. Rerun with --rebuild."
+    cli::die "The Python executable is missing in $PYENV_PFX. Rerun with --rebuild."
+
 [[ "$PYTHON_EXE" == "$BUILD_ROOT/"* && -f "$PYTHON_EXE" ]] && common::exec_as_target test -x "$PYTHON_EXE" ||
-    common::die "Expected an executable Python inside $PYENV_PFX. Rerun with --rebuild."
+    cli::die "Expected an executable Python inside $PYENV_PFX. Rerun with --rebuild."
 
 # Inspect CPython's installed version header without starting Python.
 VERSION_HEADER=''
-for header in "$BUILD_ROOT/include/python$PYTHON_ABI/patchlevel.h" "$BUILD_ROOT/include/python${PYTHON_ABI}m/patchlevel.h"; do
+
+for header in "$BUILD_ROOT/include/python$PYTHON_ABI/patchlevel.h" \
+              "$BUILD_ROOT/include/python${PYTHON_ABI}m/patchlevel.h"; do
     resolved="$(common::exec_as_target realpath -e -- "$header" 2>/dev/null)" || continue
+
     if [[ "$resolved" == "$BUILD_ROOT/"* && -f "$resolved" ]]; then
         VERSION_HEADER="$resolved"
         break
     fi
 done
+
 [[ -n "$VERSION_HEADER" ]] ||
-    common::die "No Python version header inside $PYENV_PFX. Rerun with --rebuild."
+    cli::die "No Python version header inside $PYENV_PFX. Rerun with --rebuild."
 
 BUILT_VERSION=''
 version_pattern='^[[:blank:]]*#[[:blank:]]*define[[:blank:]]+PY_VERSION[[:blank:]]+"([^"]+)"'
+
 while IFS= read -r line || [[ -n "$line" ]]; do
     if [[ "$line" =~ $version_pattern ]]; then
         BUILT_VERSION="${BASH_REMATCH[1]}"
         break
     fi
 done < "$VERSION_HEADER"
+
 [[ "$BUILT_VERSION" == "$PYVER" ]] ||
-    common::die "Expected Python $PYVER in $PYENV_PFX; found ${BUILT_VERSION:-no version}. Rerun with --rebuild."
+    cli::die "Expected Python $PYVER in $PYENV_PFX; found ${BUILT_VERSION:-no version}. Rerun with --rebuild."
 
 LIBPY=''
+
 for lib_abi in "$PYTHON_ABI" "${PYTHON_ABI}m"; do
     for library in "$BUILD_ROOT/lib/libpython$lib_abi.so" "$BUILD_ROOT"/lib/libpython"$lib_abi".so.*; do
         resolved="$(common::exec_as_target realpath -e -- "$library" 2>/dev/null)" || continue
+
         if [[ "$resolved" == "$BUILD_ROOT/"* && -f "$resolved" && -s "$resolved" ]]; then
             LIBPY="$resolved"
             break 2
         fi
     done
 done
-[[ -n "$LIBPY" ]] || common::die "No libpython shared object inside $PYENV_PFX. Rerun with --rebuild."
+
+[[ -n "$LIBPY" ]] || cli::die "No libpython shared object inside $PYENV_PFX. Rerun with --rebuild."
 BUILD_READY=true
 
-common::step "Build complete: $PYENV_PFX"
+cli::success 'Validate Python build' "$PYVER"
+cli::detail "$PYENV_PFX"
 
-common::step "Switching IDA python version..."
+cli::step 'Registering Python with IDA Pro'
 
 common::exec_as_target "$IDA_SWITCH" --force-path "$LIBPY" ||
-    common::die "Registration failed for $IDA_APP. Check the tool output and rerun with --ida-dir if needed."
+    cli::die "Registration failed for $IDA_APP. Check the tool output and rerun with --ida-dir if needed."
 
-common::summary "IDA Pro registered with Python $PYVER"
+cli::summary "IDA Pro registered with Python $PYVER"
