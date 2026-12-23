@@ -39,8 +39,7 @@ try {
                         restore = 'Restore original Terminal settings'
                     })
                 }
-                New-MenuPage -Name Presets -Title 'Catppuccin presets' -Choices $PresetNames -Multiple `
-                    -Hint 'Add themes and color schemes without changing the active scheme.'
+                New-MenuPage -Name Presets -Title 'Catppuccin presets' -Choices $PresetNames -Multiple
             )
         }
     } else {
@@ -74,7 +73,7 @@ try {
         } else {
             $labels = $selected | ForEach-Object { $PresetNames[$_] }
             Write-Field 'Presets' ($labels -join ', ') -StandardError
-            Write-Field 'Action' 'Add missing themes and color schemes' -StandardError
+            Write-Field 'Action' 'Add missing presets; keep active scheme' -StandardError
         }
         $confirmed = Confirm-SettingsChange -Yes:$Yes -Navigation $picker
     } while (-not $Menu -and $picker.Status -eq 'edit')

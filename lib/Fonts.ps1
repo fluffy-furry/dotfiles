@@ -59,16 +59,16 @@ function New-FontMenu {
         $choices[$id] = $FontCatalog[$id].Label
     }
 
-    $families = New-MenuPage -Name Fonts -Title 'Nerd Fonts' -Choices $choices -Multiple `
-        -Hint 'Choose the families to install for this user.'
+    $families = New-MenuPage -Name Fonts -Title 'Nerd Fonts' -Choices $choices -Multiple
+
     foreach ($item in $families.Items) {
         $family = $FontCatalog[$item.Name]
         $format = [IO.Path]::GetExtension($family.Pattern).TrimStart('.').ToUpperInvariant()
         $item.Detail = "$($family.Styles) styles   $format"
     }
 
-    $terminal = New-MenuPage -Name Terminal -Title 'Windows Terminal font' `
-        -Hint 'A font change applies to all Terminal profiles.'
+    $terminal = New-MenuPage -Name Terminal -Title 'Windows Terminal font'
+
     $terminal.Refresh = {
         param($page, $answers)
 

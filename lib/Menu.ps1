@@ -3,7 +3,6 @@ function New-MenuPage {
         [string]$Name,
         [string]$Title,
         [Collections.IDictionary]$Choices,
-        [string]$Hint,
         [switch]$Multiple
     )
 
@@ -15,7 +14,6 @@ function New-MenuPage {
         Name = $Name
         Title = $Title
         Items = @($items)
-        Hint = $Hint
         Multiple = $Multiple.IsPresent
         Checked = @{}
         Index = 0
@@ -101,11 +99,8 @@ function Get-MenuFrame {
     $separator = $spare -ge 2
 
     if (-not $isLauncher -and $spare -ge 1) {
-        if ($spare -ge 5) { $rows.Add(@()) }
+        if ($spare -ge 4) { $rows.Add(@()) }
         $rows.Add(@(' :: ', 'Marker', $Page.Title, 'Yellow'))
-        if ($Page.Hint -and $spare -ge 4 -and $Width -ge $Page.Hint.Length + 4) {
-            $rows.Add(@("    $($Page.Hint)", ''))
-        }
         if ($spare -ge 3) { $rows.Add(@()) }
     }
 

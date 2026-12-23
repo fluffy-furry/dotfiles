@@ -42,7 +42,7 @@ try {
                 New-MenuPage -Name Font -Title 'Oh My Posh font' -Choices ([ordered]@{
                     leave = 'Leave fonts alone'
                     install = 'Install Cascadia Mono Nerd Font'
-                }) -Hint 'If installed, this becomes the font for all Terminal profiles.'
+                })
             )
         }
         if (-not (Read-SetupMenu $Menu)) { return }
@@ -92,7 +92,7 @@ try {
     if (-not $program) {
         Write-Field 'Install' 'WinGet: JanDeDobbeleer.OhMyPosh (current user)'
     }
-    Write-Detail 'Replaces the Starship or Oh My Posh loader in this profile.'
+    Write-Field 'Replaces' 'Any Starship or Oh My Posh loader'
 
     if ($Menu -and -not (Confirm-SettingsChange)) {
         return

@@ -75,8 +75,7 @@ try {
             }
             $Menu.Pages = @(
                 Get-ProfilePage
-                New-MenuPage -Name Preset -Title 'Starship' -Choices $choices `
-                    -Hint 'Catppuccin Powerline with rounded separators and a clock.'
+                New-MenuPage -Name Preset -Title 'Starship' -Choices $choices
             )
         }
         if (-not (Read-SetupMenu $Menu)) { return }
@@ -106,7 +105,7 @@ try {
     if ($KeepConfig) {
         Write-Field 'Preset' 'Keep current settings'
     } else {
-        Write-Field 'Preset' "Catppuccin $($PresetNames[$Flavor]), rounded separators"
+        Write-Field 'Preset' "Catppuccin $($PresetNames[$Flavor])"
     }
     Write-Field 'Config' $config
     Write-Field 'Profile' $ProfilePath
@@ -115,7 +114,7 @@ try {
     if (-not $program) {
         Write-Field 'Install' 'WinGet: Starship.Starship'
     }
-    Write-Detail 'Replaces the Oh My Posh or Starship loader. Icons need a Nerd Font.'
+    Write-Field 'Replaces' 'Any Starship or Oh My Posh loader'
 
     if ($Menu -and -not (Confirm-SettingsChange)) {
         return

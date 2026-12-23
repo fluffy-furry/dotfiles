@@ -282,7 +282,7 @@ try {
                     New-MenuPage -Name Source -Title 'PowerShell 7' -Choices ([ordered]@{
                         install = 'Install or upgrade with WinGet'
                         existing = 'Use an existing installation'
-                    }) -Hint 'Set defaults in Windows Terminal and detected VS Code editors.'
+                    })
                 )
             }
             if (-not (Read-SetupMenu $Menu)) { return }
