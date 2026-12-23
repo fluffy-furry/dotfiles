@@ -39,6 +39,18 @@ $script:FontCatalog = [ordered]@{
     }
 }
 
+function Get-FontFileNames {
+    param([string]$Id)
+
+    $styles = @('Regular', 'Italic', 'Bold', 'BoldItalic', 'Light', 'LightItalic', 'SemiBold', 'SemiBoldItalic')
+    switch ($Id) {
+        'jetbrains-mono' { $styles += 'Medium', 'MediumItalic', 'ExtraBold', 'ExtraBoldItalic', 'ExtraLight', 'ExtraLightItalic', 'Thin', 'ThinItalic' }
+        'cascadia-mono' { $styles += 'ExtraLight', 'ExtraLightItalic', 'SemiLight', 'SemiLightItalic' }
+        default { $styles += 'Medium', 'MediumItalic', 'Heavy', 'HeavyItalic' }
+    }
+    foreach ($style in $styles) { $FontCatalog[$Id].Pattern.Replace('*', $style) }
+}
+
 function Resolve-FontSelection {
     param([string[]]$Font)
 
@@ -54,18 +66,21 @@ function Resolve-FontSelection {
 }
 
 function New-FontMenu {
+    param($Inventory, [switch]$Remove)
+
     $choices = [ordered]@{}
     foreach ($id in $FontCatalog.Keys) {
-        $choices[$id] = $FontCatalog[$id].Label
+        if (-not $Remove -or $Inventory.Families[$id].Eligible) { $choices[$id] = $FontCatalog[$id].Label }
     }
-
-    $families = New-MenuPage -Name Fonts -Title 'Nerd Fonts' -Choices $choices -Multiple
-
+    $title = if ($Remove) { 'Remove Nerd Fonts' } else { 'Nerd Fonts' }
+    $families = New-MenuPage -Name Fonts -Title $title -Choices $choices -Multiple
     foreach ($item in $families.Items) {
-        $family = $FontCatalog[$item.Name]
-        $format = [IO.Path]::GetExtension($family.Pattern).TrimStart('.').ToUpperInvariant()
-        $item.Detail = "$($family.Styles) styles   $format"
+        $stats = $Inventory.Families[$item.Name]
+        $item.Detail = if ($Remove) { "$($stats.Removable) removable" } else { "$($stats.Count)/$($FontCatalog[$item.Name].Styles) styles" }
+        if ($Remove -and $stats.Faces) { $item.Detail += ' + face' }
+        if ($stats.Protected) { $item.Detail += "  $($stats.Protected) protected" }
     }
+    if ($Remove) { return $families }
 
     $terminal = New-MenuPage -Name Terminal -Title 'Windows Terminal font'
 

@@ -1,6 +1,5 @@
-[Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)
+if (-not $Status) { [Console]::OutputEncoding = [Text.UTF8Encoding]::new($false) }
 $script:Clock = [Diagnostics.Stopwatch]::StartNew()
-
 # Oh My Posh Catppuccin: session blue, path pink, Git lavender. The two blends fill the five logo rows.
 $script:Styles = @{
     Accent      = @('38;2;138;173;244', 'Blue')
@@ -22,7 +21,7 @@ $script:Styles = @{
 
 $script:LabelColors = 'Accent', 'Green', 'Marker', 'Mauve', 'Sky', 'Yellow', 'Teal', 'Peach', 'Info'
 $script:FieldIndex = 0
-$script:ReviewLines = $null
+$script:ReviewRows = $null
 
 function Get-TerminalWidth {
     param([switch]$StandardError)
@@ -75,9 +74,16 @@ function Write-CliLine {
         [switch]$StandardError,
         [IO.TextWriter]$Stream,
         [int]$Width = [int]::MaxValue,
-        [Collections.Generic.List[int]]$Lengths = $script:ReviewLines
+        [Collections.Generic.List[int]]$Lengths
     )
 
+    if ($null -ne $script:ReviewRows) {
+        for ($i = 0; $i -lt $Parts.Count; $i += 2) {
+            $Parts[$i] = [string]$Parts[$i] -replace '[\p{Cc}\p{Cf}]', '?'
+        }
+        $script:ReviewRows.Add($Parts)
+        return
+    }
     if (-not $Stream) {
         $Stream = if ($StandardError) { [Console]::Error } else { [Console]::Out }
     }

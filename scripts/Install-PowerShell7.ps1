@@ -4,9 +4,13 @@ param(
     [string]$SettingsPath,
     [string]$VSCodeSettingsPath,
     [switch]$SkipInstall,
+    [switch]$Status,
+    [switch]$Remove,
+    [switch]$Yes,
     [switch]$Help,
     [Parameter(DontShow)][hashtable]$Menu,
-    [Parameter(DontShow)][switch]$Resumed
+    [Parameter(DontShow)][switch]$Resumed,
+    [Parameter(DontShow)][string]$ExpectedTargets
 )
 
 $ErrorActionPreference = 'Stop'
@@ -82,14 +86,17 @@ function Install-PowerShell7 {
     return $true
 }
 
-function Find-PowerShell7 {
-    $candidates = @(
-        (Join-Path $env:ProgramFiles 'PowerShell\7\pwsh.exe'),
-        (Join-Path $env:LOCALAPPDATA 'Programs\PowerShell\7\pwsh.exe'),
-        (Join-Path $env:LOCALAPPDATA 'Microsoft\WindowsApps\pwsh.exe')
-    )
-    $candidates += @(Get-Command pwsh.exe -All -CommandType Application -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Source)
+function Get-PowerShell7Candidates {
+    if ($env:ProgramFiles) { Join-Path $env:ProgramFiles 'PowerShell\7\pwsh.exe' }
+    if ($env:LOCALAPPDATA) {
+        Join-Path $env:LOCALAPPDATA 'Programs\PowerShell\7\pwsh.exe'
+        Join-Path $env:LOCALAPPDATA 'Microsoft\WindowsApps\pwsh.exe'
+    }
+    Get-Command pwsh.exe -All -CommandType Application -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Source
+}
 
+function Find-PowerShell7 {
+    $candidates = @(Get-PowerShell7Candidates)
     $installations = foreach ($candidate in $candidates | Select-Object -Unique) {
         if (-not (Test-Path -LiteralPath $candidate -PathType Leaf)) {
             continue
@@ -132,7 +139,7 @@ function Get-ShellSettingsTargets {
 
     if ($EditorPath) {
         [pscustomobject]@{ Kind = 'Editor'; Path = (Resolve-FilePath $EditorPath) }
-    } else {
+    } elseif ($env:APPDATA) {
         foreach ($editorName in @('Code', 'Code - Insiders', 'VSCodium')) {
             $userDirectory = Join-Path $env:APPDATA "$editorName\User"
             if (-not (Test-Path -LiteralPath $userDirectory -PathType Container)) {
@@ -148,69 +155,6 @@ function Get-ShellSettingsTargets {
             }
         }
     }
-}
-
-function Set-TerminalPowerShellDefault {
-    param([System.Collections.IDictionary]$Settings, [string]$Executable)
-
-    $profiles = Get-SettingsObject -Object $Settings -Name 'profiles'
-    $defaults = Get-SettingsObject -Object $profiles -Name 'defaults'
-    $defaults['startingDirectory'] = '%USERPROFILE%'
-
-    if ($null -eq $profiles['list']) {
-        $profiles['list'] = @()
-    }
-    if ($profiles['list'] -isnot [array]) {
-        throw "Settings property 'profiles.list' must be an array."
-    }
-    foreach ($entry in $profiles['list']) {
-        if ($entry -isnot [System.Collections.IDictionary]) {
-            throw 'Each terminal profile must be an object.'
-        }
-    }
-
-    $profileId = '{d92cc4ba-b07c-4905-9fde-62ecec492131}'
-    $matchingProfiles = @($profiles['list'] | Where-Object { $_['guid'] -eq $profileId })
-    if ($matchingProfiles.Count -gt 1) {
-        throw 'Multiple PowerShell profiles have the same identifier.'
-    }
-
-    if ($matchingProfiles.Count -eq 1) {
-        $entry = $matchingProfiles[0]
-    } else {
-        $entry = @{ guid = $profileId; name = 'PowerShell 7' }
-        $profiles['list'] += $entry
-    }
-
-    $entry.Remove('source') | Out-Null
-    $entry['commandline'] = '"' + $Executable + '" -NoLogo'
-    $entry['startingDirectory'] = '%USERPROFILE%'
-    $entry['hidden'] = $false
-
-    $Settings['defaultProfile'] = $profileId
-    $Settings['firstWindowPreference'] = 'defaultProfile'
-    $Settings.Remove('startupActions') | Out-Null
-}
-
-function Set-EditorPowerShellDefault {
-    param([System.Collections.IDictionary]$Settings, [string]$Executable)
-
-    $profiles = Get-SettingsObject -Object $Settings -Name 'terminal.integrated.profiles.windows'
-    $entry = Get-SettingsObject -Object $profiles -Name 'PowerShell 7'
-    $entry.Remove('source') | Out-Null
-    $entry['path'] = $Executable
-    $entry['args'] = @('-NoLogo')
-    $Settings['terminal.integrated.defaultProfile.windows'] = 'PowerShell 7'
-
-    $automationProfile = Get-SettingsObject -Object $Settings -Name 'terminal.integrated.automationProfile.windows'
-    $automationProfile['path'] = $Executable
-    $automationProfile['args'] = @('-NoLogo', '-NoProfile')
-    $Settings.Remove('terminal.integrated.shell.windows') | Out-Null
-    $Settings.Remove('terminal.integrated.shellArgs.windows') | Out-Null
-
-    $extensionExecutables = Get-SettingsObject -Object $Settings -Name 'powershell.powerShellAdditionalExePaths'
-    $extensionExecutables['PowerShell 7'] = $Executable
-    $Settings['powershell.powerShellDefaultVersion'] = 'PowerShell 7'
 }
 
 function Set-PowerShellUserPolicy {
@@ -238,26 +182,91 @@ function Set-PowerShellUserPolicy {
     return $true
 }
 
-function Get-ShellSettingsChanges {
-    param([object[]]$Targets, [string]$Executable)
+$profileId = '{d92cc4ba-b07c-4905-9fde-62ecec492131}'
 
-    foreach ($target in $Targets) {
-        $settings = if (Test-Path -LiteralPath $target.Path) { Read-Settings $target.Path } else { @{} }
-        $original = ConvertTo-Json -InputObject $settings -Depth 100
+function Set-TerminalPowerShellDefault {
+    param($Document, [string]$Executable)
 
-        if ($target.Kind -eq 'Terminal') {
-            Set-TerminalPowerShellDefault $settings $Executable
-        } else {
-            Set-EditorPowerShellDefault $settings $Executable
+    Set-ManagedField $Document PowerShell7 'profiles/defaults/startingDirectory' '%USERPROFILE%'
+    $slot = Get-SettingsList $Document 'profiles/list'
+    $list = $slot.Object[$slot.Key]
+    foreach ($entry in $list) {
+        if ($entry -isnot [Collections.IDictionary]) { throw 'Each Terminal profile must be an object.' }
+    }
+    $matching = @($list | Where-Object { $_.guid -eq $profileId })
+    if ($matching.Count -gt 1) { throw 'Multiple PowerShell profiles have the same identifier.' }
+    $row = "guid:$profileId"
+    if (-not $matching.Count) {
+        $slot.Object[$slot.Key] += [ordered]@{ guid = $profileId; name = 'PowerShell 7' }
+        $Document.Parents += @{ Path = 'profiles/list'; Seed = $row }
+    }
+
+    Set-ManagedField $Document PowerShell7 'source' -Row $row -Delete
+    Set-ManagedField $Document PowerShell7 'commandline' ('"' + $Executable + '" -NoLogo') -Row $row
+    Set-ManagedField $Document PowerShell7 'startingDirectory' '%USERPROFILE%' -Row $row
+    Set-ManagedField $Document PowerShell7 'hidden' $false -Row $row
+    Set-ManagedField $Document PowerShell7 'defaultProfile' $profileId
+    Set-ManagedField $Document PowerShell7 'firstWindowPreference' 'defaultProfile'
+    Set-ManagedField $Document PowerShell7 'startupActions' -Delete
+}
+
+function Set-EditorPowerShellDefault {
+    param($Document, [string]$Executable)
+
+    $profileKey = 'terminal.integrated.profiles.windows/PowerShell 7'
+    $automation = 'terminal.integrated.automationProfile.windows'
+    Set-ManagedField $Document PowerShell7 "$profileKey/source" -Delete
+    Set-ManagedField $Document PowerShell7 "$profileKey/path" $Executable
+    Set-ManagedField $Document PowerShell7 "$profileKey/args" @('-NoLogo')
+    Set-ManagedField $Document PowerShell7 'terminal.integrated.defaultProfile.windows' 'PowerShell 7'
+    Set-ManagedField $Document PowerShell7 "$automation/path" $Executable
+    Set-ManagedField $Document PowerShell7 "$automation/args" @('-NoLogo', '-NoProfile')
+    Set-ManagedField $Document PowerShell7 'terminal.integrated.shell.windows' -Delete
+    Set-ManagedField $Document PowerShell7 'terminal.integrated.shellArgs.windows' -Delete
+    Set-ManagedField $Document PowerShell7 'powershell.powerShellAdditionalExePaths/PowerShell 7' $Executable
+    Set-ManagedField $Document PowerShell7 'powershell.powerShellDefaultVersion' 'PowerShell 7'
+}
+
+function Get-ShellPlan {
+    foreach ($target in Get-ShellSettingsTargets $SettingsPath $VSCodeSettingsPath) {
+        if (($Status -or $Remove) -and ($SettingsPath -or $VSCodeSettingsPath)) {
+            if ($target.Kind -eq 'Editor' -and -not $VSCodeSettingsPath) { continue }
+            if ($target.Kind -eq 'Terminal' -and -not $SettingsPath) { continue }
         }
-
-        $content = ConvertTo-Json -InputObject $settings -Depth 100
-        if ($original -ceq $content) {
-            Write-Detail "Already set: $($target.Path)"
-            continue
+        try {
+            $doc = Open-SettingsDocument $target.Path
+            $owned = @(Get-ManagedFields $doc PowerShell7)
+            $total = @($doc.Fields | Where-Object { $_.Owner -eq 'PowerShell7' }).Count
+            $current = if ($target.Kind -eq 'Terminal') {
+                $doc.Root['defaultProfile'] -eq $profileId
+            } else {
+                $doc.Root['terminal.integrated.defaultProfile.windows'] -eq 'PowerShell 7'
+            }
+            @{
+                Kind = $target.Kind; Document = $doc; Target = $doc.Target; Fields = $owned
+                Current = $current; Protected = $total -gt $owned.Count -or ($current -and -not $owned.Count)
+            }
+        } catch {
+            @{ Kind = $target.Kind; Problem = "$_"; Protected = $true }
         }
+    }
+}
 
-        [pscustomobject]@{ Kind = $target.Kind; Path = $target.Path; Content = $content }
+function Show-ShellStatus {
+    param([object[]]$Plan)
+
+    # Discovery must not start a second shell, WinGet or an app execution alias.
+    $program = Get-PowerShell7Candidates | Where-Object { [IO.File]::Exists($_) } | Select-Object -First 1
+    $default = @($Plan | Where-Object { $_.Current }).Count
+    $summary = if ($program -or $PSVersionTable.PSVersion.Major -eq 7) { 'Installed' } else { 'Not installed' }
+    if ($Plan.Count) { $summary += ", $default/$($Plan.Count) default" }
+    if ($Plan.Protected -contains $true) { $summary += ', protected' }
+    $summary
+    if ($program) { "  Binary: $program" }
+    foreach ($item in $Plan) {
+        if ($item.Problem) { "  Protected: $($item.Problem)"; continue }
+        $state = if ($item.Current) { 'default' } else { 'not default' }
+        "  $($item.Kind): $($item.Target.Path) ($state, $($item.Fields.Count) removable fields)"
     }
 }
 
@@ -267,6 +276,9 @@ try {
             '-SettingsPath <path>' = 'Target a specific Windows Terminal settings file.'
             '-VSCodeSettingsPath <path>' = 'Target a specific editor settings file.'
             '-SkipInstall' = 'Configure an existing PowerShell 7 installation.'
+            '-Status' = 'Check installed shell and live defaults.'
+            '-Remove' = 'Undo unchanged defaults; keep PowerShell and execution policy.'
+            '-Yes' = 'Apply without confirmation.'
             '-Help' = 'Show this help.'
         })
         Write-Detail 'Only the WinGet install can request elevation. -SkipInstall does not.'
@@ -275,94 +287,105 @@ try {
         return
     }
 
+    if ($Resumed -and ($Remove -or $Menu -or -not $SkipInstall -or $ExpectedTargets -notmatch '^[0-9A-F]{64}$')) {
+        throw 'Invalid PowerShell 7 setup handoff.'
+    }
+    $plan = @(Get-ShellPlan)
+    if ($Status) { Show-ShellStatus $plan; return }
+    $removable = @($plan | Where-Object { $_.Fields.Count })
+    if ($Remove -and -not $removable.Count) { Write-Unchanged 'No managed PowerShell 7 defaults to remove.'; return }
+    $picker = $null
+    if ($Menu -or (-not $Remove -and -not $Yes -and -not $Resumed -and -not $SkipInstall -and -not $SettingsPath -and -not $VSCodeSettingsPath)) {
+        $source = New-MenuPage Source 'PowerShell 7' ([ordered]@{
+            install = 'Install or upgrade with WinGet'
+            existing = 'Use an existing installation'
+        })
+        $picker = New-SetupPicker 'PowerShell 7' $source -CanRemove:($removable.Count -gt 0) -RemoveTitle 'Remove PowerShell 7 defaults'
+    }
+
     if (-not $Resumed) {
-        if ($Menu) {
-            if (-not $Menu.Pages) {
-                $Menu.Pages = @(
-                    New-MenuPage -Name Source -Title 'PowerShell 7' -Choices ([ordered]@{
-                        install = 'Install or upgrade with WinGet'
-                        existing = 'Use an existing installation'
-                    })
-                )
+        do {
+            if ($picker) {
+                if (-not (Read-SetupMenu $picker)) { return }
+                $Remove = $picker.Removing
+                $SkipInstall = $picker.Answers.Source -eq 'existing'
             }
-            if (-not (Read-SetupMenu $Menu)) { return }
-            $SkipInstall = $Menu.Answers.Source -eq 'existing'
-        } else {
-            Write-Section 'PowerShell 7'
-        }
-
-        $source = if ($SkipInstall) { 'Existing stable installation' } else { 'WinGet: Microsoft.PowerShell' }
-        $terminal = if ($SettingsPath) { Resolve-FilePath $SettingsPath } else { 'Detected Windows Terminal profiles' }
-        $editor = if ($VSCodeSettingsPath) { Resolve-FilePath $VSCodeSettingsPath } else { 'VS Code, Insiders and VSCodium' }
-
-        Write-Field 'Source' $source
-        Write-Field 'Terminal' $terminal
-        Write-Field 'Editors' $editor
-        Write-Field 'Policy' 'Current user: RemoteSigned if needed'
-        if (-not $SkipInstall) {
-            Write-Detail 'WinGet may request administrator approval.'
-        }
-        Write-Caution 'Replaces Terminal startup actions and sets PowerShell 7 as the default.'
-
-        if ($Menu -and -not (Confirm-SettingsChange)) {
-            return
-        }
+            Start-Review
+            if ($Remove) {
+                foreach ($item in $removable) {
+                    Write-Field $item.Kind "$($item.Target.Path) ($($item.Fields.Count) fields)"
+                }
+                Write-Field 'Keep' 'PowerShell, policy and later settings edits'
+            } else {
+                $label = if ($SkipInstall) { 'Existing stable installation' } else { 'WinGet: Microsoft.PowerShell' }
+                Write-Field 'Source' $label
+                foreach ($item in $plan) { Write-Field $item.Kind $item.Target.Path }
+                Write-Field 'Policy' 'Current user: RemoteSigned if needed'
+                if (-not $SkipInstall) { Write-Detail 'WinGet may request administrator approval.' }
+                Write-Caution 'Replaces Terminal startup actions and sets PowerShell 7 as the default.'
+            }
+            $confirmed = Confirm-SettingsChange 'PowerShell 7 defaults' -Remove:$Remove -Yes:$Yes -Navigation $picker
+        } while ($picker.Status -eq 'edit')
+        if (-not $confirmed) { return }
     }
 
+    if ($Remove) {
+        Invoke-ChangeSet $removable.Target {
+            foreach ($item in $removable) {
+                Remove-ManagedFields $item.Document $item.Fields
+                Save-SettingsDocument $item.Document
+            }
+        } -Removing
+        Write-Summary 'Removed managed PowerShell 7 defaults'
+        return
+    }
+    if (-not $plan.Count) { throw 'Open Windows Terminal or VS Code once, or supply a settings path.' }
+    foreach ($item in $plan) { if ($item.Problem) { throw $item.Problem } }
+    $reviewKey = Get-Digest (@(foreach ($item in $plan) {
+        "$($item.Target.Key) $($item.Target.File.Stamp) $($item.Target.Receipt.Stamp)"
+    }) -join "`n")
+    if ($Resumed -and $ExpectedTargets -cne $reviewKey) { throw 'Shell settings changed after review.' }
+    Assert-Targets $plan.Target
     $installed = $false
-    if (-not $SkipInstall) {
-        $installed = Install-PowerShell7
-    }
+    if (-not $SkipInstall) { $installed = Install-PowerShell7 }
     $executable = Find-PowerShell7
 
     # Apply the user policy in the target edition, not in Windows PowerShell 5.1.
     if ($PSVersionTable.PSVersion.Major -lt 7) {
-        $arguments = @('-NoLogo', '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $PSCommandPath, '-SkipInstall', '-Resumed')
-        if ($SettingsPath) {
-            $arguments += @('-SettingsPath', (Resolve-FilePath $SettingsPath))
-        }
-        if ($VSCodeSettingsPath) {
-            $arguments += @('-VSCodeSettingsPath', (Resolve-FilePath $VSCodeSettingsPath))
-        }
-
+        $arguments = @('-NoLogo', '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $PSCommandPath,
+            '-SkipInstall', '-Resumed', '-ExpectedTargets', $reviewKey)
+        if ($SettingsPath) { $arguments += @('-SettingsPath', (Resolve-FilePath $SettingsPath)) }
+        if ($VSCodeSettingsPath) { $arguments += @('-VSCodeSettingsPath', (Resolve-FilePath $VSCodeSettingsPath)) }
         & $executable @arguments
         if ($global:LASTEXITCODE -eq 21) {
             $global:LASTEXITCODE = 0
-            if ($Menu -and -not $installed) {
-                $Menu.Status = 'unchanged'
-            }
+            if ($Menu -and -not $installed) { $Menu.Status = 'unchanged' }
         } elseif ($global:LASTEXITCODE -ne 0) {
             throw "PowerShell 7 setup failed with exit code $global:LASTEXITCODE."
         }
         return
     }
 
-    $targets = @(Get-ShellSettingsTargets $SettingsPath $VSCodeSettingsPath)
-    if (-not $targets.Count) {
-        throw 'No terminal or editor settings were found. Open Windows Terminal or VS Code once, or supply a settings path.'
+    foreach ($item in $plan) {
+        if ($item.Kind -eq 'Terminal') { Set-TerminalPowerShellDefault $item.Document $executable }
+        else { Set-EditorPowerShellDefault $item.Document $executable }
     }
-
-    $changes = @(Get-ShellSettingsChanges $targets $executable)
-    foreach ($change in $changes) {
-        Save-OriginalFile $change.Path -AllowMissing
+    $changes = @($plan | Where-Object { $_.Document.Changed })
+    $policyChanged = Invoke-ChangeSet $plan.Target {
+        Set-PowerShellUserPolicy
+        foreach ($item in $changes) {
+            Save-SettingsDocument $item.Document
+            Write-Status "Configure $($item.Kind) defaults"
+            Write-Detail $item.Target.Path
+        }
     }
-
-    $policyChanged = Set-PowerShellUserPolicy
-    foreach ($change in $changes) {
-        Write-AtomicText $change.Path $change.Content
-        Write-Status "Configure $($change.Kind) defaults"
-        Write-Detail $change.Path
-    }
-
     if ($changes.Count) {
         Write-Summary "PowerShell 7 defaults updated in $($changes.Count) settings files"
     } elseif ($installed -or $policyChanged) {
         Write-Summary 'PowerShell 7 configured. Shell defaults were already current.'
     } else {
         Write-Unchanged 'PowerShell 7 was already the default in the detected settings.'
-        if ($Resumed) {
-            exit 21
-        }
+        if ($Resumed) { exit 21 }
     }
     Write-Detail 'Restart Windows Terminal and VS Code, then open a new terminal.'
 } catch {

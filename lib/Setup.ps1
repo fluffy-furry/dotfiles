@@ -1,5 +1,9 @@
+# Missing menu options and JSON members are normal, even under a strict caller.
+Set-StrictMode -Off
 . (Join-Path $PSScriptRoot 'Cli.ps1')
 . (Join-Path $PSScriptRoot 'Menu.ps1')
+. (Join-Path $PSScriptRoot 'Changes.ps1')
+. (Join-Path $PSScriptRoot 'Settings.ps1')
 
 $script:PresetNames = [ordered]@{
     frappe    = "Frapp$([char]0xE9)"
@@ -43,7 +47,7 @@ function Resolve-TerminalSettingsPath {
     }
 
     foreach ($candidate in Get-TerminalSettingsPaths) {
-        if ((Test-Path -LiteralPath $candidate) -or (Test-Path -LiteralPath "$candidate.dotfiles.bak")) {
+        if (Test-Path -LiteralPath $candidate -PathType Leaf) {
             return $candidate
         }
     }
@@ -120,39 +124,6 @@ function Read-Settings {
     }
 }
 
-function Get-SettingsObject {
-    param([Collections.IDictionary]$Object, [string]$Name)
-
-    if ($null -eq $Object) {
-        throw "Cannot set '$Name' on an invalid settings object."
-    }
-    if ($null -eq $Object[$Name]) {
-        $Object[$Name] = @{}
-    }
-    if ($Object[$Name] -isnot [Collections.IDictionary]) {
-        throw "Settings property '$Name' must be an object."
-    }
-
-    return $Object[$Name]
-}
-
-function Set-TerminalFont {
-    param([Collections.IDictionary]$Settings, [string]$Face)
-
-    $profiles = Get-SettingsObject $Settings 'profiles'
-    $defaults = Get-SettingsObject $profiles 'defaults'
-    if ($null -ne $profiles['list'] -and $profiles['list'] -isnot [array]) {
-        throw "Settings property 'profiles.list' must be an array."
-    }
-
-    $font = Get-SettingsObject $defaults 'font'
-    $font['face'] = $Face
-    foreach ($entry in $profiles['list']) {
-        $font = Get-SettingsObject $entry 'font'
-        $font['face'] = $Face
-    }
-}
-
 function Save-RemoteFile {
     param([string]$Uri, [string]$Path, [int]$Timeout = 60)
 
@@ -177,81 +148,6 @@ function Get-RemoteSettings {
     } finally {
         [IO.File]::Delete($temporary)
     }
-}
-
-function Write-AtomicFile {
-    param([string]$Path, [AllowEmptyCollection()][byte[]]$Bytes)
-
-    $absolutePath = Resolve-FilePath $Path
-    $directory = [IO.Path]::GetDirectoryName($absolutePath)
-    [void][IO.Directory]::CreateDirectory($directory)
-    $temporary = Join-Path $directory ([IO.Path]::GetRandomFileName())
-
-    try {
-        [IO.File]::WriteAllBytes($temporary, $Bytes)
-        if ([IO.File]::Exists($absolutePath)) {
-            [IO.File]::Replace($temporary, $absolutePath, [Management.Automation.Language.NullString]::Value)
-        } else {
-            [IO.File]::Move($temporary, $absolutePath)
-        }
-    } finally {
-        if ([IO.File]::Exists($temporary)) {
-            [IO.File]::Delete($temporary)
-        }
-    }
-}
-
-function Write-AtomicText {
-    param([string]$Path, [AllowEmptyString()][string]$Content)
-
-    Write-AtomicFile $Path ([Text.UTF8Encoding]::new($false).GetBytes($Content))
-}
-
-function Save-OriginalFile {
-    param([string]$Path, [switch]$AllowMissing)
-
-    $Path = Resolve-FilePath $Path
-    $backup = "$Path.dotfiles.bak"
-    $missing = "$Path.dotfiles.absent"
-
-    foreach ($snapshot in @($backup, $missing)) {
-        if ((Test-Path -LiteralPath $snapshot) -and -not (Test-Path -LiteralPath $snapshot -PathType Leaf)) {
-            throw "Snapshot path is not a file: $snapshot"
-        }
-    }
-
-    if ((Test-Path -LiteralPath $backup) -or (Test-Path -LiteralPath $missing)) {
-        return
-    }
-
-    if (Test-Path -LiteralPath $Path -PathType Leaf) {
-        [IO.File]::Copy($Path, $backup, $false)
-        Write-Detail "Saved original configuration: $backup"
-    } elseif ($AllowMissing -and -not (Test-Path -LiteralPath $Path)) {
-        Write-AtomicText $missing ''
-    } else {
-        throw "Cannot back up missing or invalid file: $Path"
-    }
-}
-
-function Restore-OriginalFile {
-    param([string]$Path)
-
-    $Path = Resolve-FilePath $Path
-    $backup = "$Path.dotfiles.bak"
-    $missing = "$Path.dotfiles.absent"
-
-    if (Test-Path -LiteralPath $backup -PathType Leaf) {
-        Write-AtomicFile $Path ([IO.File]::ReadAllBytes($backup))
-    } elseif (Test-Path -LiteralPath $missing -PathType Leaf) {
-        if (Test-Path -LiteralPath $Path -PathType Leaf) {
-            Remove-Item -LiteralPath $Path
-        }
-    } else {
-        throw "No original configuration snapshot exists for $Path."
-    }
-
-    Write-Detail "Restored $Path"
 }
 
 function Invoke-CheckedCommand {
