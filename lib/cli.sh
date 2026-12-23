@@ -278,22 +278,6 @@ cli::usage() {
     done
 }
 
-cli::parse_no_options() {
-    local synopsis="$1" description="$2"
-    shift 2
-
-    (( $# )) || return 0
-
-    case "$1" in
-        -h|--help)
-            cli::usage "$synopsis" "$description"
-            exit 0
-        ;;
-
-        *) cli::die "Unknown option: $1" ;;
-    esac
-}
-
 cli::summary() {
     cli::paint '1;32' " :: $*"
 

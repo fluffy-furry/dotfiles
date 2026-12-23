@@ -2,7 +2,6 @@
 set -euo pipefail
 
 source "$(CDPATH= cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)/../lib/setup.sh"
-source "$LIB_DIR/menu.sh"
 
 TEMP_DIR=""
 BOOT_STAGE=""
@@ -27,17 +26,18 @@ tpm::cleanup() {
     [[ -z "$BOOT_STAGE" ]] || rm -rf -- "$BOOT_STAGE" || true
     [[ -z "$TEMP_DIR" ]] || rm -rf -- "$TEMP_DIR" || true
 
-    # A failed utility can return 20 or 21. Reserve those codes for explicit menu choices.
+    # A failed utility can return a menu exit code. Reserve those codes for explicit menu choices.
     if [[ "$UI_EMBEDDED" == true ]]; then
         case "$status" in
             0) exit "$TPM_MENU_RESULT" ;;
-            20|21) exit 1 ;;
+            20|21|22|23) exit 1 ;;
         esac
     fi
 }
 
 tpm::usage() {
     cli::usage 'sudo ./scripts/configure_tpm.sh [options]' 'Enroll a LUKS2 volume for TPM2 unlock.' \
+        '    --status'        'check crypttab settings without probing disks' \
         '    --device DEVICE' 'select a LUKS2 block device without the device picker' \
         '    --pcr7'          'bind to PCR 7 (default: systemd policy)' \
         '    --yes'           'apply without the final confirmation'
@@ -57,7 +57,7 @@ tpm::choose() {
     [[ -t 0 && -t 2 ]] || cli::die 'Menu selection needs terminal stdin and stderr.'
 
     # Only the index goes to stdout. The device picker captures it in a subshell.
-    menu::page select "$1" 0 '' "${@:2}"
+    menu::page select "$1" 0 "${@:2}"
     [[ "$MENU_KEY" != eof ]] || cli::die 'Input ended before a menu choice was made.'
     [[ "$MENU_ACTION" == next ]] || return 2
 
@@ -73,7 +73,7 @@ tpm::finish_prompt() {
 
 tpm::unchanged() {
     cli::outcome 'Unchanged' 'Kept the existing TPM enrollment, crypttab and dracut settings.'
-    TPM_MENU_RESULT=21
+    TPM_MENU_RESULT=23
 }
 
 tpm::confirm_changes() {
@@ -81,7 +81,8 @@ tpm::confirm_changes() {
 
     [[ -t 0 && -t 2 ]] || cli::die 'Confirmation needs terminal stdin and stderr. Use --yes to skip it.'
 
-    menu::confirm 'Apply enrollment and boot changes?'
+    local MENU_QUESTION='Apply enrollment and boot changes?' MENU_AUTO=false
+    menu::review 'TPM2 disk unlock' "$@"
     [[ "$MENU_KEY" != eof ]] || cli::die 'Input ended before confirmation; no changes were applied.'
     [[ "$MENU_ACTION" == apply ]] || return 2
 }
@@ -464,6 +465,44 @@ tpm::publish_boot_images() {
     done
 }
 
+tpm::status() {
+    if [[ ! -e /etc/crypttab && ! -L /etc/crypttab ]]; then
+        printf 'No crypttab\n'
+    elif [[ ! -f /etc/crypttab || ! -r /etc/crypttab || -L /etc/crypttab ]]; then
+        printf 'Check crypttab permissions\n'
+    elif awk '!/^[[:space:]]*#/ && $4 ~ /(^|,)tpm2-device=/ { found=1 } END { exit !found }' /etc/crypttab; then
+        printf 'TPM option in crypttab\n'
+    else
+        printf 'No TPM option in crypttab\n'
+    fi
+    printf '  Enrollment: not checked. Select a volume to inspect it with sudo.\n'
+}
+
+tpm::policy_page() {
+    local MENU_QUESTION='Continue to volume selection?' MENU_ACCEPT='Select volume with sudo'
+    local -a policies=('Systemd default' 'Bind to PCR 7')
+
+    if (( $1 == 0 )); then
+        menu::page select 'TPM2 PCR policy' "$MENU_INDEX" "${policies[@]}"
+        policy_index=$MENU_INDEX
+        return
+    fi
+    menu::review 'TPM2 disk unlock' 'PCR policy' "${policies[policy_index]}" \
+        'Next step' 'Inspect LUKS2 volumes with sudo' \
+        Confirmation 'Review enrollment and boot changes separately' \
+        Recovery 'Keep your recovery key handy'
+}
+
+tpm::launch() {
+    local policy_index=0
+    local -a args=(--volume-menu) program=("$0")
+
+    menu::wizard menu 'TPM2 disk unlock' 'Select volume' tpm::policy_page 1
+    (( policy_index == 0 )) || args+=(--pcr7)
+    (( EUID == 0 )) || program=(sudo -- "$0")
+    exec "${program[@]}" "${args[@]}"
+}
+
 main() {
     local device="" choice=""
     local uuid image metadata boot_image_state running_kernel
@@ -471,6 +510,18 @@ main() {
     local policy='systemd default'
     local -a enroll_options=()
     local enroll=true rebuild_initramfs=false assume_yes=false
+
+    if [[ $# == 1 && "$1" == --status ]]; then
+        common::require_linux
+        tpm::status
+        return
+    fi
+    if [[ "$UI_EMBEDDED" == true ]]; then tpm::launch; fi
+    if [[ "${1:-}" == --volume-menu ]]; then
+        UI_EMBEDDED=true
+        shift
+        (( $# == 0 )) || [[ $# == 1 && "$1" == --pcr7 ]] || cli::die 'Unexpected volume menu arguments.'
+    fi
 
     while (( $# )); do
         case "$1" in
@@ -620,43 +671,30 @@ main() {
         cli::detail 'TPM unlock for this volume uses the system crypttab.'
     fi
 
-    {
-        cli::section 'Review proposed changes'
-        cli::field 'Device' "$device"
-        cli::field 'LUKS UUID' "$uuid"
-        cli::field 'TPM device' "$TPM_DEVICE"
+    local -a review=(Device "$device" 'LUKS UUID' "$uuid" 'TPM device' "$TPM_DEVICE")
+    if [[ "$enroll" == true ]]; then
+        review+=(Enrollment 'Add TPM2; keep existing slots' 'PCR policy' "$policy")
+    else
+        review+=(Enrollment 'Keep existing TPM2 enrollment' 'PCR/PIN' 'Keep existing policy')
+    fi
+    if [[ "$CRYPTTAB_CHANGED" == true ]]; then
+        review+=(Crypttab "$crypttab (add tpm2-device=auto)")
+    else
+        review+=(Crypttab "Leave $crypttab unchanged")
+    fi
+    if [[ "$rebuild_initramfs" == true ]]; then
+        review+=(Dracut "$config (ensure TPM modules)")
+        for image in "${BOOT_IMAGES[@]}"; do review+=('Boot image' "Replace $image"); done
+    else
+        review+=(Dracut 'No changes' 'Boot images' 'No changes')
+    fi
+    review+=(Recovery 'Keep your LUKS passphrase or recovery key handy.')
 
-        if [[ "$enroll" == true ]]; then
-            cli::field 'Enrollment' 'Add TPM2; keep existing slots'
-            cli::field 'PCR policy' "$policy"
-        else
-            cli::field 'Enrollment' 'Keep existing TPM2 enrollment'
-            cli::field 'PCR/PIN' 'Keep existing policy'
-        fi
-
-        if [[ "$CRYPTTAB_CHANGED" == true ]]; then
-            cli::field 'Crypttab' "$crypttab (add tpm2-device=auto)"
-        else
-            cli::field 'Crypttab' "Leave $crypttab unchanged"
-        fi
-
-        if [[ "$rebuild_initramfs" == true ]]; then
-            cli::field 'Dracut' "$config (ensure TPM modules)"
-            for image in "${BOOT_IMAGES[@]}"; do
-                cli::field 'Boot image' "Replace $image"
-            done
-        else
-            cli::field 'Dracut' 'No changes'
-            cli::field 'Boot images' 'No changes'
-        fi
-
-        printf '\n'
-        cli::warn 'Keep your LUKS passphrase or recovery key handy.'
-    } >&2
-
-    if [[ "$assume_yes" == false ]]; then
-        printf '\n' >&2
-        tpm::confirm_changes || {
+    if [[ "$assume_yes" == true ]]; then
+        local MENU_AUTO=true
+        menu::review 'Review proposed changes' "${review[@]}"
+    else
+        tpm::confirm_changes "${review[@]}" || {
             tpm::finish_prompt "$?"
             return
         }

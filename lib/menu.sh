@@ -4,27 +4,48 @@ MENU_INDEX=0
 MENU_ACTION=''
 MENU_PENDING=''
 MENU_BACK_LABEL=Back
-MENU_QUESTION='Apply these changes?'
-MENU_ACCEPT='Apply changes'
 MENU_LINES=()
-MENU_TIMEOUT=0.08
-if (( BASH_VERSINFO[0] < 4 )); then
-    MENU_TIMEOUT=1
-fi
 
 menu::require_terminal() {
-    [[ -t 0 && -t 1 && -t 2 ]] || cli::die "The menu needs a terminal. $1"
+    [[ -t 0 && -t 2 && ( -t 1 || "${2:-}" == review ) ]] || cli::die "The menu needs a terminal. $1"
 }
 
-# read restores the terminal after each key, including on interruption. A lone Esc
-# needs a short timeout to distinguish it from an arrow key's escape sequence.
+# Keep echo off between keystrokes. Restore the original mode even if a reader is interrupted.
+menu::start_input() {
+    MENU_TTY="$(stty -g)" || cli::die 'Cannot read terminal settings.'
+    trap 'stty "$MENU_TTY" || true' EXIT
+    trap 'exit 129' HUP
+    trap 'exit 130' INT
+    trap 'exit 131' QUIT
+    trap 'exit 143' TERM
+    # A Ctrl+C arriving while the next reader starts must not be lost between processes.
+    stty -icanon -echo min 1 time 0 intr undef susp undef
+}
+
+menu::stop_input() {
+    if [[ "$MENU_ACTION" == apply ]]; then
+        # Restore interrupts before checking for a Ctrl+C queued with the final Enter.
+        stty "$MENU_TTY" -icanon -echo min 1 time 0 susp undef
+        while menu::character -t 0.01; do :; done
+    fi
+    stty "$MENU_TTY"
+    trap - EXIT HUP INT QUIT TERM
+}
+
+menu::character() {
+    IFS= read -rsn1 -d '' "$@" MENU_CHAR || return 1
+    [[ "$MENU_CHAR" != $'\003' ]] || exit 130
+}
+
 menu::key() {
-    local key part sequence='' i
+    local key sequence='' i
 
     if [[ -n "$MENU_PENDING" ]]; then
         key="$MENU_PENDING"
         MENU_PENDING=''
-    elif ! IFS= read -rsn1 -d '' key; then
+    elif menu::character; then
+        key="$MENU_CHAR"
+    else
         MENU_KEY=eof
         return
     fi
@@ -36,17 +57,17 @@ menu::key() {
         $'\025') MENU_KEY=clear ;;
         $'\033')
             MENU_KEY=back
-            IFS= read -rsn1 -d '' -t "$MENU_TIMEOUT" part || return 0
-            if [[ "$part" != '[' && "$part" != O ]]; then
-                MENU_PENDING="$part"
+            menu::character -t 0.08 || return 0
+            if [[ "$MENU_CHAR" != '[' && "$MENU_CHAR" != O ]]; then
+                MENU_PENDING="$MENU_CHAR"
                 return 0
             fi
 
             MENU_KEY=ignore
             for (( i=0; i<12; i++ )); do
-                IFS= read -rsn1 -d '' -t "$MENU_TIMEOUT" part || return 0
-                sequence+="$part"
-                [[ "$part" == [0-9\;] ]] || break
+                menu::character -t 0.08 || return 0
+                sequence+="$MENU_CHAR"
+                [[ "$MENU_CHAR" == [0-9\;] ]] || break
             done
 
             case "$sequence" in
@@ -67,6 +88,7 @@ menu::begin() {
     local size length count=0 rows columns
 
     size="$(stty size <&2 2>/dev/null || true)"
+    MENU_SIZE="$size"
     rows="${size%% *}"
     columns="${size##* }"
     [[ "$rows" =~ ^[1-9][0-9]*$ ]] || rows="${LINES:-24}"
@@ -137,6 +159,12 @@ menu::item() {
                 result="${MENU_RESULTS[i]:-}"
             fi
         ;;
+        confirm)
+            if [[ "$OPERATION" == remove && "$i" == 1 ]]; then
+                color='1;31'
+                prefix_color="$color"
+            fi
+        ;;
         multi)
             if [[ "${MENU_CHECKED[i]:-0}" == 1 ]]; then
                 prefix='[x]  '
@@ -166,6 +194,25 @@ menu::item() {
     fi
 
     local -a row=('1;33' "$pointer" "$prefix_color" "$prefix" "$color" "$title")
+    local reserve=0
+    if [[ -n "$result" ]]; then reserve=$((${#result} + 6)); fi
+    if [[ "$mode" == home ]] && (( width + ${#detail} + reserve > room )); then
+        detail="${detail%%,*}"
+    fi
+
+    if [[ -n "$detail" ]] && (( width + ${#detail} + reserve <= room )); then
+        local detail_color=''
+        if [[ "$mode" == home ]]; then
+            case "$detail" in
+                *protected*|*partial*|*edited*|*missing*|Unavailable|Check*) detail_color='1;33' ;;
+                'Not installed'|'No IDA builds'|'0/4 installed'|'pyenv not found') detail_color='90' ;;
+                *) detail_color="${UI_COLORS[1]}" ;;
+            esac
+        fi
+        printf -v padding '%*s' "$((width - ${#title}))" ''
+        row+=("$detail_color" "$padding$detail")
+        room=$((room - ${#padding} - ${#detail}))
+    fi
 
     if [[ -n "$result" ]]; then
         case "$result" in
@@ -178,9 +225,6 @@ menu::item() {
             printf -v padding '%*s' "$gap" ''
             row+=('90' "${padding//  / .}" "$status_color" "[ $result ]")
         fi
-    elif [[ -n "$detail" ]] && (( width + ${#detail} <= room )); then
-        printf -v padding '%*s' "$((width - ${#title}))" ''
-        row+=('' "$padding$detail")
     fi
     menu::row "${row[@]}"
 
@@ -195,27 +239,31 @@ menu::item() {
 }
 
 menu::draw() {
-    local mode="$1" title="$2" hint="$3" warning="$4" selected="$5"
-    shift 5
+    local mode="$1" title="$2" warning="$3" selected="$4"
+    shift 4
     local -a items=("$@")
     local n=$# i width=0 footer=1 groups=false spare visible first last help
     local number=$((MENU_INDEX + 1)) extra=0 room
 
     menu::begin
+    if [[ "$mode" == confirm ]]; then
+        menu::review_panel "${review_fields[@]}"
+        if (( review_next != 0 )); then
+            menu::show
+            return
+        fi
+    fi
     if [[ "$mode" == multi ]] && (( MENU_HEIGHT >= 3 )); then
         footer=2
     fi
     (( MENU_HEIGHT > 1 )) || footer=0
-    spare=$((MENU_HEIGHT - n - footer))
+    spare=$((MENU_HEIGHT - ${#MENU_LINES[@]} - n - footer))
 
     if [[ "$mode" == home ]]; then
         (( spare < 8 )) || groups=true
     elif (( spare >= 1 )); then
-        if (( spare >= 5 )); then menu::row; fi
+        if (( spare >= 4 )); then menu::row; fi
         menu::heading "$title"
-        if [[ -n "$hint" ]] && (( spare >= 4 && ${#hint} + 4 <= MENU_WIDTH )); then
-            menu::row '' "    $hint"
-        fi
         if (( spare >= 3 )); then menu::row; fi
     fi
 
@@ -225,7 +273,7 @@ menu::draw() {
 
     visible=$((MENU_HEIGHT - ${#MENU_LINES[@]} - footer - (spare >= 2)))
 
-    # Wrap a focused choice, including long volume names and mount points, before fitting other rows.
+    # Fit wrapped lines for the focused choice before laying out adjacent choices.
     room=$((MENU_WIDTH - 5 - ${#number}))
     if [[ "$mode" == select || "$mode" == confirm ]] && (( room > 0 )); then
         extra=$(( (${#items[MENU_INDEX]} - 1) / room ))
@@ -258,7 +306,10 @@ menu::draw() {
 
     if (( footer )); then
         case "$mode" in
-            home) help='Enter Open   Esc Quit' ;;
+            home)
+                help='Enter Open   Esc Quit'
+                if (( MENU_WIDTH >= 36 )); then help='Enter Open   R Refresh   Esc Quit'; fi
+            ;;
             multi)
                 help='Space Toggle   A All/none   Enter Next   Esc Back'
                 (( MENU_WIDTH >= 51 )) || help='Space  Enter Next  Esc Back'
@@ -275,17 +326,18 @@ menu::draw() {
 
 # Only Space and A change the checklist. The focused row lives independently.
 menu::page() {
-    local mode="$1" title="$2" hint="$4" i selected warning=''
+    local mode="$1" title="$2" i selected warning='' answer=''
     MENU_INDEX="$3"
-    shift 4
+    shift 3
     local n=$#
     (( n > 0 )) || cli::die 'No menu entries available.'
     (( MENU_INDEX < n )) || MENU_INDEX=0
 
     if [[ "$mode" == confirm ]]; then
+        # No keystroke queued on a setup page may approve a review.
         MENU_INDEX=0
         MENU_PENDING=''
-        while IFS= read -rsn1 -d '' -t "$MENU_TIMEOUT" i; do :; done
+        while menu::character -t 0.08; do :; done
     fi
 
     while true; do
@@ -295,9 +347,16 @@ menu::page() {
                 selected=$((selected + ${MENU_CHECKED[i]:-0}))
             done
         fi
-        menu::draw "$mode" "$title" "$hint" "$warning" "$selected" "$@"
+        menu::draw "$mode" "$title" "$warning" "$selected" "$@"
         menu::key
         warning=''
+        if [[ "$mode" == confirm ]]; then
+            if [[ "$MENU_KEY" == enter && "$(stty size <&2 2>/dev/null || true)" != "$MENU_SIZE" ]]; then
+                review_size=''
+                continue
+            fi
+            menu::review_key
+        fi
 
         case "$MENU_KEY" in
             up)   MENU_INDEX=$(((MENU_INDEX + n - 1) % n)) ;;
@@ -315,8 +374,9 @@ menu::page() {
                     for (( i=0; i<n; i++ )); do MENU_CHECKED[i]=$((selected != n)); done
                 fi
             ;;
-            y|Y) [[ "$mode" != confirm ]] || MENU_INDEX=1 ;;
-            n|N) [[ "$mode" != confirm ]] || MENU_INDEX=0 ;;
+            r|R)
+                if [[ "$mode" == home ]]; then MENU_ACTION=refresh; break; fi
+            ;;
             back) MENU_ACTION=back; break ;;
             q|Q|quit|eof) MENU_ACTION=quit; break ;;
             enter)
@@ -393,45 +453,152 @@ menu::input() {
     menu::close
 }
 
-# The callback decides which page is visible next. Keep focus for each visited page.
+# Explicit arguments skip the picker, not the review. Only --yes skips confirmation.
 menu::wizard() {
-    local render="$1" step=0
-    local -a MENU_CHECKED=()
-    MENU_FOCUS=()
+    local mode="$1" title="$2" render review_step step choice=0 manage=false
+    local MENU_BACK_LABEL=Back MENU_AUTO=false
+    local -a MENU_CHECKED=() MENU_FOCUS=()
+
+    if [[ "$mode" == yes ]]; then
+        MENU_AUTO=true
+    else
+        menu::require_terminal 'Use --yes with explicit settings to skip confirmation.' "$mode"
+        menu::start_input
+    fi
+    if [[ "$mode" == menu && "$OPERATION" == install && "$CAN_REMOVE" == true ]]; then manage=true; fi
 
     while true; do
-        MENU_INDEX="${MENU_FOCUS[step]:-0}"
-        "$render" "$step"
-        MENU_FOCUS[step]=$MENU_INDEX
+        if [[ "$manage" == true ]]; then
+            menu::page select "$title" "$choice" "$3" "$6"
+            [[ "$MENU_ACTION" == next ]] || break
+            choice=$MENU_INDEX
+            if (( choice )); then OPERATION=remove; else OPERATION=install; fi
+        fi
 
-        case "$MENU_ACTION" in
-            next) step=$((step + 1)) ;;
-            back)
-                (( step > 0 )) || return 0
-                step=$((step - 1))
-            ;;
-            *) return 0 ;;
-        esac
+        if [[ "$OPERATION" == remove ]]; then
+            render="$7"
+            review_step="$8"
+        else
+            render="$4"
+            review_step="$5"
+        fi
+        if [[ "$mode" != menu ]]; then
+            MENU_BACK_LABEL=Cancel
+            "$render" "$review_step"
+            break
+        fi
+
+        # Install and remove may show different subsets of the same catalog.
+        MENU_FOCUS=()
+        MENU_CHECKED=()
+        step=0
+        while true; do
+            MENU_INDEX="${MENU_FOCUS[step]:-0}"
+            "$render" "$step"
+            MENU_FOCUS[step]=$MENU_INDEX
+            case "$MENU_ACTION" in
+                next) step=$((step + 1)) ;;
+                back)
+                    (( step > 0 )) || break
+                    step=$((step - 1))
+                ;;
+                *) break ;;
+            esac
+        done
+        [[ "$manage" == true && "$MENU_ACTION" == back ]] || break
     done
+    menu::finish
 }
 
-menu::confirm() {
-    local MENU_INDEX=0
+# An installer returns to its caller only after explicit approval.
+menu::finish() {
+    [[ "$MENU_AUTO" == true ]] || menu::stop_input
 
-    menu::page confirm "${1:-$MENU_QUESTION}" 0 '' 'Cancel' "$MENU_ACCEPT"
-    if [[ "$MENU_ACTION" == next ]]; then
-        if (( MENU_INDEX == 1 )); then MENU_ACTION=apply; else MENU_ACTION=cancel; fi
+    case "$MENU_ACTION" in
+        apply)
+            if [[ "$UI_EMBEDDED" == true ]]; then exec 3>&-; fi
+            SECONDS=0
+            return 0
+        ;;
+        cancel) cli::outcome Cancelled 'No settings changed.' >&2 ;;
+        back|quit) ;;
+        *) cli::die 'No review decision.' ;;
+    esac
+
+    [[ "$UI_EMBEDDED" == true ]] || exit 0
+    case "$MENU_ACTION" in
+        cancel) exit 20 ;;
+        back)
+            if [[ -n "$MENU_PENDING" ]]; then printf '%s' "$MENU_PENDING" >&3; fi
+            exit 21
+        ;;
+        quit) exit 22 ;;
+    esac
+}
+
+menu::review_key() {
+    case "$MENU_KEY" in
+        back|q|Q|quit|eof) return ;;
+    esac
+
+    if (( review_next != 0 )); then
+        if [[ "$MENU_KEY" == enter ]] && (( review_next > 0 )); then
+            review_start=$review_next
+            while menu::character -t 0.08; do :; done
+        fi
+        MENU_KEY=ignore
+        return
     fi
+
+    # A shortcut inside a typed sentence must never select Apply.
+    case "$MENU_KEY" in
+        up|down|home|end) answer='' ;;
+        1|2)
+            if [[ -n "$answer" ]]; then
+                answer=invalid
+                MENU_INDEX=0
+                MENU_KEY=ignore
+            else
+                answer=number
+            fi
+        ;;
+        enter) ;;
+        *)
+            answer+="$MENU_KEY"
+            MENU_INDEX=0
+            case "$answer" in
+                [yY]|[yY][eE][sS]) MENU_INDEX=1 ;;
+                [yY][eE]) ;;
+                *) answer=invalid ;;
+            esac
+            MENU_KEY=ignore
+        ;;
+    esac
 }
 
-menu::review() {
-    local title="$1" label value color field=0 indent width
-    local -a review
-    shift
+menu::review_row() {
+    cli::panel_row "$MENU_WIDTH" "$@"
+    review_rows+=("$UI_ROW")
+    lengths+=("$UI_ROW_LENGTH")
+}
 
-    menu::begin
-    menu::row
-    menu::heading "$title / Review"
+menu::review_panel() {
+    local label value color field=0 indent width i count remaining
+    local -a review_rows=() lengths=()
+
+    if [[ "$review_size" != "$MENU_HEIGHT:$MENU_WIDTH" ]]; then
+        review_size="$MENU_HEIGHT:$MENU_WIDTH"
+        review_start=0
+        MENU_INDEX=0
+        answer=''
+    fi
+    if (( MENU_HEIGHT < 6 || MENU_WIDTH < 20 )); then
+        review_next=-1
+        menu::row '1;33' ' Resize to review'
+        if (( MENU_HEIGHT > 1 )); then menu::row '' " Esc $MENU_BACK_LABEL"; fi
+        return
+    fi
+
     while (( $# )); do
         printf -v label '  %-13s ' "$1:"
         value="${2//[[:cntrl:]]/?}"
@@ -439,24 +606,64 @@ menu::review() {
         field=$((field + 1))
         shift 2
 
-        if (( ${#label} + ${#value} <= MENU_WIDTH )); then
-            menu::row "$color" "$label" '' "$value"
-        else
-            menu::row "$color" "$label"
-            indent='    '
-            (( MENU_WIDTH > 4 )) || indent=''
-            width=$((MENU_WIDTH - ${#indent}))
-            while [[ -n "$value" ]]; do
-                menu::row '' "$indent${value:0:width}"
-                value="${value:width}"
-            done
-        fi
+        width=$((MENU_WIDTH - ${#label}))
+        (( width > 0 )) || width=1
+        menu::review_row "$color" "$label" '' "${value:0:width}"
+        value="${value:width}"
+        indent='    '
+        width=$((MENU_WIDTH - ${#indent}))
+        while [[ -n "$value" ]]; do
+            menu::review_row '' "$indent${value:0:width}"
+            value="${value:width}"
+        done
     done
-    menu::show
-    review=("${MENU_LINES[@]}")
-    MENU_LINES=()
 
-    menu::confirm
-    MENU_LINES=("${review[@]}")
-    menu::close
+    # Budget for both headings, both choices and the footer in the same frame.
+    remaining=$(( ${#review_rows[@]} - review_start ))
+    count=$remaining
+    review_next=0
+    if (( remaining + 5 > MENU_HEIGHT )); then
+        count=$((MENU_HEIGHT - 2))
+        (( count < remaining )) || count=$((remaining - 1))
+        review_next=$((review_start + count))
+    elif (( remaining + 9 <= MENU_HEIGHT )); then
+        menu::row
+    fi
+
+    menu::heading "$review_title / Review"
+    for (( i=review_start; i<review_start+count; i++ )); do
+        MENU_BUFFER+="${review_rows[i]}"
+        MENU_LINES+=("${lengths[i]}")
+    done
+    if (( review_next )); then
+        menu::row "${UI_COLORS[3]}" " Enter More  Esc $MENU_BACK_LABEL"
+    fi
+}
+
+menu::review() {
+    local review_title="$1" review_start=0 review_next=0 review_size='' MENU_INDEX=0
+    shift
+    local -a review_fields=("$@")
+
+    if [[ "$MENU_AUTO" == true ]]; then
+        {
+            cli::measure
+            cli::section "$review_title"
+            while (( $# )); do
+                cli::field "$1:" "$2"
+                shift 2
+            done
+        } >&2
+        MENU_ACTION=apply
+        return
+    fi
+
+    if [[ "$OPERATION" == remove ]]; then
+        menu::page confirm 'Remove these items?' 0 'Cancel' 'Remove'
+    else
+        menu::page confirm "${MENU_QUESTION:-Apply these changes?}" 0 'Cancel' "${MENU_ACCEPT:-Apply changes}"
+    fi
+    if [[ "$MENU_ACTION" == next ]]; then
+        if (( MENU_INDEX == 1 )); then MENU_ACTION=apply; else MENU_ACTION=cancel; fi
+    fi
 }

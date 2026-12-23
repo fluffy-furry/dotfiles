@@ -2,51 +2,71 @@
 set -euo pipefail
 
 source "$(CDPATH= cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)/../lib/setup.sh"
-
 source "$LIB_DIR/download.sh"
+source "$LIB_DIR/starship_status.sh"
 
-readonly CONFIG_MARKER="# Managed by install_starship.sh; local changes will be replaced."
+FLAVORS=(frappe latte macchiato mocha keep)
+PRESETS=(Frappe Latte Macchiato Mocha 'Keep my Starship config')
+cli::utf8 && PRESETS[0]='Frappé'
 
-CONFIG_PATH=""
-CONFIG_MODE=""
-STARSHIP_BIN=""
-TEMP_BINARY_DIR=""
-TEMP_CONFIG=""
 FLAVOR=''
+STARSHIP_BIN=''
 
-starship::parse_args() {
-    while (( $# )); do
-        case "$1" in
-            --flavor|--keep-config)
-                [[ -z "$FLAVOR" ]] || cli::die 'Choose one --flavor or --keep-config.'
-                if [[ "$1" == --keep-config ]]; then
-                    FLAVOR=keep
-                else
-                    case "${2:-}" in
-                        frappe|latte|macchiato|mocha) FLAVOR="$2" ;;
-                        *) cli::die 'Choose frappe, latte, macchiato or mocha with --flavor.' ;;
-                    esac
-                    shift
-                fi
-            ;;
-            -h|--help)
-                cli::usage './scripts/install_starship.sh [options]' \
-                    'Set up Starship in Zsh with Catppuccin Powerline.' \
-                    '    --flavor NAME' 'frappe (default), latte, macchiato or mocha' \
-                    '    --keep-config' 'enable Starship without changing its configuration'
-                exit 0
-            ;;
-            *) cli::die "Unknown option: $1" ;;
-        esac
-        shift
-    done
-
-    FLAVOR="${FLAVOR:-frappe}"
+starship::lock() {
+    local reviewed="$STARSHIP_PLAN"
+    change::begin
+    starship::scan
+    [[ "$reviewed" == "$STARSHIP_PLAN" ]] || cli::die 'Starship settings changed after review.'
 }
 
-starship::cleanup() {
-    [[ -z "$TEMP_BINARY_DIR" ]] || common::exec_as_target rm -rf -- "$TEMP_BINARY_DIR" || true
-    [[ -z "$TEMP_CONFIG" ]] || common::exec_as_target rm -f -- "$TEMP_CONFIG" || true
+starship::page() {
+    local i preset='Keep current settings'
+    local -a fields=()
+
+    if (( $1 == 0 )); then
+        menu::page select 'Starship prompt' "$MENU_INDEX" "${PRESETS[@]}"
+        FLAVOR="${FLAVORS[MENU_INDEX]}"
+        return
+    fi
+
+    if [[ "$FLAVOR" != keep ]]; then
+        for i in "${!FLAVORS[@]}"; do
+            [[ "${FLAVORS[i]}" != "$FLAVOR" ]] || preset="Catppuccin ${PRESETS[i]}"
+        done
+        fields+=(Config "$CONFIG_PATH")
+    fi
+    if [[ "$SHELL_STATE" == external ]]; then
+        fields+=('Keep loader' "$ZSHRC")
+    elif [[ "$SHELL_STATE" == managed && "$LOADER_BIN" != "${STARSHIP_BIN:-$LOCAL_BIN}" ]]; then
+        fields+=('Fix loader' "$ZSHRC")
+    else
+        fields+=(Zsh "$ZSHRC")
+    fi
+    if [[ -n "$STARSHIP_BIN" ]]; then
+        fields+=(Use "$STARSHIP_BIN")
+    else
+        fields+=(Install "$LOCAL_BIN")
+    fi
+    menu::review 'Starship prompt' Preset "$preset" "${fields[@]}"
+}
+
+starship::remove_page() {
+    local -a fields=()
+    if [[ "$SHELL_STATE" == managed ]]; then
+        fields+=('Undo loader' "$ZSHRC")
+    elif [[ "$SHELL_STATE" != absent ]]; then
+        fields+=('Keep loader' "$ZSHRC")
+    fi
+    if [[ "$CONFIG_STATE" == managed && "$SHARED" == false ]]; then
+        fields+=(Remove "$CONFIG_PATH")
+    elif [[ "$CONFIG_STATE" != absent ]]; then
+        fields+=('Keep config' "$CONFIG_PATH ($CONFIG_STATE)")
+    fi
+    if [[ "$REMOVE_BIN" == true ]]; then fields+=(Remove "$LOCAL_BIN"); fi
+    if [[ -n "$STARSHIP_BIN" && ( "$REMOVE_BIN" == false || "$STARSHIP_BIN" != "$LOCAL_BIN" ) ]]; then
+        fields+=('Keep binary' "$STARSHIP_BIN")
+    fi
+    menu::review 'Remove Starship setup' "${fields[@]}" Backups "$STATE_DIR"
 }
 
 starship::ensure_dependencies() {
@@ -66,178 +86,182 @@ starship::ensure_dependencies() {
     common::run_privileged apt-get install -y "${packages[@]}"
 }
 
-starship::find_binary() {
-    local candidate found
-
-    found="$(common::run_as_target 'command -v starship' 2>/dev/null || true)"
-    found="${found##*$'\n'}"
-
-    for candidate in "$found" "$TARGET_HOME/.local/bin/starship" /usr/local/bin/starship /usr/bin/starship; do
-        if [[ -x "$candidate" ]]; then
-            printf '%s\n' "$candidate"
-
-            return 0
-        fi
-    done
-
-    return 1
-}
-
 starship::install_binary() {
-    local arch triplet directory binary
-
-    if STARSHIP_BIN="$(starship::find_binary)"; then
-        cli::success 'Use existing Starship'
-        cli::detail "$STARSHIP_BIN"
-
-        return
-    fi
-
+    local arch triplet hash archive fingerprint
+    local release='https://github.com/starship/starship/releases/download/v1.28.1'
     arch="$(uname -m)"
     case "$arch" in
-        x86_64|aarch64) triplet="$arch-unknown-linux-musl" ;;
-        i?86) triplet=i686-unknown-linux-musl ;;
-        armv7l) triplet=arm-unknown-linux-musleabihf ;;
-        riscv64) triplet=riscv64gc-unknown-linux-musl ;;
-        *) cli::die 'Install Starship with your package manager for this architecture, then rerun.' ;;
+        x86_64)
+            triplet=x86_64-unknown-linux-musl
+            hash=e37c84a07c3ed34da273934c2474380ddac1f1c67a6593051e8a938b04e3e168
+        ;;
+        aarch64)
+            triplet=aarch64-unknown-linux-musl
+            hash=d75976c3c9dc52da148657e7615ac04f7aa93ae0c87e5c67cd938e252812bdb4
+        ;;
+        i?86)
+            triplet=i686-unknown-linux-musl
+            hash=6d219f2e561c58a455b8e95a11a05111bb09e582347f8e2e017cb28493450a12
+        ;;
+        armv7l)
+            triplet=arm-unknown-linux-musleabihf
+            hash=560a789306e9c4bd8846755c0e4f6a01b0aecfcf55026b1ccd17da1bdc30d5b1
+        ;;
+        riscv64)
+            triplet=riscv64gc-unknown-linux-musl
+            hash=bb6a98e15c68b4420d3b491a366e26e40d225ae027d6b98c563a745172ad4053
+        ;;
+        *) cli::die 'Install Starship with your package manager for this architecture.' ;;
     esac
 
-    cli::success 'Select Linux release' "$arch"
-
+    [[ "$BINARY_FINGERPRINT" == absent ]] || cli::die "Refusing to replace $LOCAL_BIN."
+    STARSHIP_BIN="$LOCAL_BIN"
     starship::ensure_dependencies curl tar gzip
-    cli::success 'Check download tools'
-
-    directory="$TARGET_HOME/.local/bin"
-    STARSHIP_BIN="$directory/starship"
-
-    common::exec_as_target mkdir -p -- "$directory"
-    TEMP_BINARY_DIR="$(common::exec_as_target mktemp -d "$directory/.starship.XXXXXXXX")"
-    binary="$TEMP_BINARY_DIR/starship"
-
-    cli::step 'Downloading the latest Starship release'
-
-    common::curl_https "https://github.com/starship/starship/releases/latest/download/starship-$triplet.tar.gz" |
-        common::exec_as_target tar -xzO -f - -- starship |
-        common::exec_as_target tee -- "$binary" >/dev/null ||
-        cli::die 'Could not download or extract Starship.'
-
-    common::exec_as_target test -s "$binary" ||
-        cli::die 'The Starship archive did not contain a usable binary.'
-
-    common::exec_as_target chmod 0755 -- "$binary"
-    common::exec_as_target mv -nT -- "$binary" "$STARSHIP_BIN"
-    common::exec_as_target test ! -e "$binary" || cli::die "Refusing to replace $STARSHIP_BIN."
-
-    cli::success 'Install Starship binary'
-    cli::detail "$STARSHIP_BIN"
+    change::stage "$LOCAL_BIN"
+    archive="$STAGE/starship.tar.gz"
+    cli::step 'Fetching Starship'
+    common::curl_https "$release/starship-$triplet.tar.gz" > "$archive"
+    [[ "$(state::hash < "$archive")" == "$hash" ]] || cli::die 'Starship checksum mismatch.'
+    tar -xzOf "$archive" -- starship > "$STAGE/new"
+    [[ -s "$STAGE/new" ]] || cli::die 'Missing Starship executable.'
+    chmod 0755 "$STAGE/new"
+    fingerprint="$(state::fingerprint "$STAGE/new")"
+    change::publish "$LOCAL_BIN" absent
+    change::record "$BIN_RECORD" "$BIN_KEY" "$fingerprint"
 }
 
-starship::prepare_config_target() {
-    local directory
+starship::generate() {
+    "$STARSHIP_BIN" preset catppuccin-powerline > "$1/preset" ||
+        cli::die 'Upgrade Starship for the Catppuccin Powerline preset.'
 
-    CONFIG_MODE="$(common::config_mode "$CONFIG_PATH")"
-
-    if common::target_path_exists "$CONFIG_PATH" &&
-        ! common::exec_as_target grep -Fqx -- "$CONFIG_MARKER" "$CONFIG_PATH"; then
-        cli::die "Refusing to replace unmanaged Starship config: $CONFIG_PATH"
-    fi
-
-    directory="$(dirname -- "$CONFIG_PATH")"
-    common::exec_as_target mkdir -p -- "$directory"
-    TEMP_CONFIG="$(common::exec_as_target mktemp "$directory/.starship-config.XXXXXXXX")"
-}
-
-starship::generate_config() {
-    local preset
-
-    preset="$(common::exec_as_target "$STARSHIP_BIN" preset catppuccin-powerline)" ||
-        cli::die 'This Starship binary does not support the Catppuccin Powerline preset. Upgrade Starship, then rerun.'
-
-    if ! awk -v marker="$CONFIG_MARKER" -v palette="catppuccin_$FLAVOR" '
-        BEGIN {
-            print marker
-        }
-
+    awk -v palette="catppuccin_$FLAVOR" '
         /^palette[[:space:]]*=/ {
             $0 = "palette = \047" palette "\047"
-            palette_count++
+            declarations++
         }
 
         $0 == "[palettes." palette "]" { found = 1 }
+        $0 == "[hostname]" { exit 1 }
 
         {
+            usernames += sub(/\$username/, "$username$hostname")
             rounded += gsub(/\[\]/, "[]")
             print
         }
 
         END {
-            if (palette_count != 1 || !found || !rounded) {
-                exit 1
-            }
-        }
-    ' <<< "$preset" | common::exec_as_target tee -- "$TEMP_CONFIG" >/dev/null; then
-        cli::die "Could not generate the catppuccin_$FLAVOR preset."
-    fi
+            if (declarations != 1 || usernames != 1 || !found || !rounded) exit 1
 
-    common::exec_as_target chmod "$CONFIG_MODE" -- "$TEMP_CONFIG"
+            print ""
+            print "[hostname]"
+            print "ssh_only = false"
+            print "trim_at = \".\""
+            print "style = \"bg:red fg:crust\""
+            print "format = \"[@$hostname]($style)\""
+        }
+    ' "$1/preset" > "$1/new" || cli::die 'Invalid Catppuccin preset. No settings changed.'
 }
 
-starship::configure_zsh() {
-    local init_line directory
+starship::configure() {
+    local fingerprint
+    starship::lock
+    [[ "$SHELL_STATE" != protected && "$SHELL_STATE" != edited ]] || cli::die "Check your Zsh profile: $ZSHRC"
+    if [[ "$FLAVOR" != keep ]]; then
+        [[ "$CONFIG_STATE" == absent || "$CONFIG_STATE" == managed ]] ||
+            cli::die "Personal or edited Starship config: $CONFIG_PATH. Use --keep-config."
+        [[ "$CONFIG_PATH" != "$ZSHRC" && "$CONFIG_PATH" != "$LOCAL_BIN" && "$CONFIG_PATH" != "$STATE_DIR/"* ]] ||
+            cli::die 'STARSHIP_CONFIG must be a separate file.'
+    fi
+    starship::ensure_dependencies zsh
+    if [[ -z "$STARSHIP_BIN" ]]; then starship::install_binary; fi
 
-    directory="$(common::zsh_config_dir)"
-    printf -v init_line 'eval "$(%q init zsh)"' "$STARSHIP_BIN"
+    if [[ "$FLAVOR" != keep ]]; then
+        change::stage "$CONFIG_PATH"
+        starship::generate "$STAGE"
+        if [[ "$CONFIG_STATE" == absent ]] || ! cmp -s -- "$CONFIG_PATH" "$STAGE/new"; then
+            if [[ "$CONFIG_STATE" == managed ]]; then chmod --reference="$CONFIG_PATH" "$STAGE/new"; fi
+            fingerprint="$(state::fingerprint "$STAGE/new")"
+            change::publish "$CONFIG_PATH" "$CONFIG_FINGERPRINT"
+            change::record "$CONFIG_RECORD" "$CONFIG_KEY" "$fingerprint"
+        fi
+    fi
+    profile::apply 0 "$STARSHIP_BIN"
+    change::commit
+    cli::summary 'Starship enabled in Zsh'
+}
 
-    common::update_shell_config starship "$directory/.zshrc" "$init_line"
+starship::remove() {
+    starship::lock
+    if [[ "$SHELL_STATE" == managed ]]; then profile::apply 0; fi
+    if [[ "$CONFIG_STATE" == managed && "$SHARED" == false ]]; then
+        change::stage "$CONFIG_PATH"
+        change::publish "$CONFIG_PATH" "$CONFIG_FINGERPRINT"
+        change::record "$CONFIG_RECORD" "$CONFIG_KEY" ''
+    fi
+    if [[ "$REMOVE_BIN" == true ]]; then
+        change::stage "$LOCAL_BIN"
+        change::publish "$LOCAL_BIN" "$BINARY_FINGERPRINT"
+        change::record "$BIN_RECORD" "$BIN_KEY" ''
+    fi
+    change::commit
+    cli::summary 'Removed Starship setup'
 }
 
 main() {
-    local display
+    local mode=menu
+    if [[ "${1:-}" != --help && "${1:-}" != -h ]]; then common::user_setup "$@"; fi
+    if [[ $# == 1 && "$1" == --status ]]; then
+        starship::scan
+        starship::status
+        return
+    fi
 
-    starship::parse_args "$@"
-    common::require_linux
-    common::require_target_user
-
-    trap starship::cleanup EXIT
-    CONFIG_PATH="${STARSHIP_CONFIG:-$TARGET_HOME/.config/starship.toml}"
-
-    cli::start 'Starship prompt'
-    if [[ "$FLAVOR" == keep ]]; then
-        cli::field 'Preset' 'Keep current settings'
-    else
-        case "$FLAVOR" in
-            frappe)    display='Frappé' ;;
-            latte)     display=Latte ;;
-            macchiato) display=Macchiato ;;
-            mocha)     display=Mocha ;;
+    while (( $# )); do
+        case "$1" in
+            -h|--help)
+                cli::usage './scripts/install_starship.sh [options]' 'Set up Starship in Zsh.' \
+                    '    --flavor NAME' 'frappe (default), latte, macchiato or mocha' \
+                    '    --keep-config' 'leave Starship settings alone' \
+                    '    --status' 'show binary, Zsh and preset status' \
+                    '    --remove' 'undo the shell setup and back up managed files' \
+                    '    --yes' 'apply without confirmation'
+                cli::detail 'Respects STARSHIP_CONFIG and exported ZDOTDIR.'
+                return
+            ;;
+            --yes) mode=yes ;;
+            --remove)
+                OPERATION=remove
+                [[ "$mode" == yes ]] || mode=review
+            ;;
+            --flavor|--keep-config)
+                [[ -z "$FLAVOR" ]] || cli::die 'Choose one --flavor or --keep-config.'
+                if [[ "$1" == --keep-config ]]; then
+                    FLAVOR=keep
+                else
+                    case "${2:-}" in
+                        frappe|latte|macchiato|mocha) FLAVOR="$2" ;;
+                        *) cli::die 'Use --flavor frappe, latte, macchiato or mocha.' ;;
+                    esac
+                    shift
+                fi
+                [[ "$mode" == yes ]] || mode=review
+            ;;
+            *) cli::die "Unknown option: $1" ;;
         esac
-        cli::field 'Preset' "Catppuccin $display"
+        shift
+    done
+
+    [[ "$OPERATION" != remove || -z "$FLAVOR" ]] || cli::die 'Do not combine --remove with a preset or --keep-config.'
+    FLAVOR="${FLAVOR:-frappe}"
+    starship::scan
+    if [[ "$OPERATION" == remove && "$CAN_REMOVE" == false ]]; then
+        cli::summary 'No managed Starship setup to remove'
+        return
     fi
-    cli::field 'Config' "$CONFIG_PATH"
-    cli::field 'Shell' "Zsh for $TARGET_USER"
-
-    if [[ "$FLAVOR" != keep ]]; then
-        starship::prepare_config_target
-    fi
-    starship::ensure_dependencies zsh
-    cli::success 'Check Zsh'
-
-    starship::install_binary
-    if [[ "$FLAVOR" != keep ]]; then
-        starship::generate_config
-        cli::success 'Generate prompt'
-    fi
-
-    starship::configure_zsh
-    cli::success 'Configure Zsh'
-
-    if [[ "$FLAVOR" != keep ]]; then
-        common::exec_as_target mv -fT -- "$TEMP_CONFIG" "$CONFIG_PATH"
-        cli::success "Write ${CONFIG_PATH##*/}"
-    fi
-
-    cli::summary 'Starship configured'
-    cli::detail 'Start a new shell with: exec zsh'
+    menu::wizard "$mode" 'Starship prompt' \
+        'Configure Starship' starship::page 1 \
+        'Remove Starship setup' starship::remove_page 0
+    if [[ "$OPERATION" == remove ]]; then starship::remove; else starship::configure; fi
 }
 
 main "$@"
