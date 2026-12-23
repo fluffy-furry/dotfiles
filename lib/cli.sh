@@ -2,6 +2,27 @@
 
 UI_WIDTH=72
 UI_EMBEDDED=false
+UI_FIELD=0
+UI_BASE=''
+UI_TEXT=''
+UI_COLORS=('1;36' '1;32' '1;35' '1;34' '1;33' '1;31' '1;36')
+UI_GRADIENT=('1;36' '1;36' '1;34' '1;34' '1;35')
+
+case "${COLORTERM:-}:${TERM:-}" in
+    truecolor:*|24bit:*|*:*direct*)
+        UI_BASE='48;2;36;39;58'
+        UI_TEXT='38;2;202;211;245'
+        UI_GRADIENT=('38;2;98;234;255' '38;2;88;197;255' '38;2;114;153;255' '38;2;174;138;255' '38;2;237;135;237')
+        UI_COLORS=('38;2;98;234;255' '38;2;166;227;161' '38;2;245;194;231' '38;2;180;190;254'
+                   '38;2;249;226;175' '38;2;250;179;135' '38;2;148;226;213')
+    ;;
+    *:*256color*)
+        UI_BASE='48;5;235'
+        UI_TEXT='38;5;189'
+        UI_GRADIENT=('38;5;87' '38;5;81' '38;5;75' '38;5;105' '38;5;213')
+        UI_COLORS=('38;5;87' '38;5;156' '38;5;218' '38;5;147' '38;5;229' '38;5;215' '38;5;122')
+    ;;
+esac
 
 cli::terminal() {
     [[ -t 1 && -n "${TERM:-}" && "$TERM" != dumb ]]
@@ -46,19 +67,91 @@ cli::paint() {
     fi
 }
 
+# Use Macchiato only for interactive rows, never for redirected or standalone output.
+cli::panel_colors() {
+    UI_PANEL_COLOR=false
+    UI_PANEL_START=''
+    UI_PANEL_RESET=$'\033[0m'
+
+    if cli::color; then
+        UI_PANEL_COLOR=true
+        if [[ -n "$UI_BASE" ]] && cli::terminal; then
+            UI_PANEL_START=$'\033['"${UI_BASE};${UI_TEXT}m"
+            UI_PANEL_RESET=$'\033[22;'"${UI_TEXT}m"
+        fi
+    fi
+}
+
+# Build a complete row, including its reset, before writing any terminal escapes.
+cli::panel_row() {
+    local width="$1" style text
+    shift
+
+    UI_ROW="$UI_PANEL_START"
+    UI_ROW_LENGTH=0
+    while (( $# >= 2 && UI_ROW_LENGTH < width )); do
+        style="$1"
+        text="${2:0:width-UI_ROW_LENGTH}"
+        shift 2
+
+        if [[ "$UI_PANEL_COLOR" == true && -n "$style" ]]; then
+            UI_ROW+=$'\033['"${style}m$text$UI_PANEL_RESET"
+        else
+            UI_ROW+="$text"
+        fi
+        UI_ROW_LENGTH=$((UI_ROW_LENGTH + ${#text}))
+    done
+
+    if [[ -n "$UI_PANEL_START" ]]; then
+        # GNU Screen normally erases with the default background, not the active one.
+        if [[ "$TERM" == screen* ]]; then
+            printf -v UI_ROW '%s%*s' "$UI_ROW" "$((width - UI_ROW_LENGTH))" ''
+            UI_ROW_LENGTH=$width
+        else
+            UI_ROW+=$'\033[K'
+        fi
+        UI_ROW+=$'\033[0m'
+    fi
+    UI_ROW+=$'\n'
+}
+
 cli::logo() {
+    local i color label value block='##'
+    local -a row
+    local -a lines=(
+        '     _       _    __ _ _'
+        '  __| | ___ | |_ / _(_) | ___  ___'
+        ' / _` |/ _ \| __| |_| | |/ _ \/ __|'
+        '| (_| | (_) | |_|  _| | |  __/\__ \'
+        ' \__,_|\___/ \__|_| |_|_|\___||___/'
+    )
+
     if ! cli::terminal || (( UI_WIDTH < 36 )); then
         return 0
     fi
 
-    cli::paint '1;36' '     _       _    __ _ _
-  __| | ___ | |_ / _(_) | ___  ___'
-    printf '\n'
-    cli::paint '1;34' ' / _` |/ _ \| __| |_| | |/ _ \/ __|
-| (_| | (_) | |_|  _| | |  __/\__ \'
-    printf '\n'
-    cli::paint '1;35' ' \__,_|\___/ \__|_| |_|_|\___||___/'
-    printf '\n'
+    cli::panel_colors
+    cli::utf8 && block='██'
+    for i in "${!lines[@]}"; do
+        row=("${UI_GRADIENT[i]}" "${lines[i]}")
+
+        if (( UI_WIDTH >= 68 && $# >= 2 )); then
+            printf -v label '%*s%-10s' "$((40 - ${#lines[i]}))" '' "$1:"
+            value="${2//[[:cntrl:]]/}"
+            row+=("${UI_COLORS[i]}" "$label" '' "$value")
+            shift 2
+        elif (( UI_WIDTH >= 68 && i == 4 )) && [[ "$UI_PANEL_COLOR" == true ]]; then
+            printf -v label '%*s' "$((40 - ${#lines[i]}))" ''
+            row+=('' "$label")
+            for color in '1;31' "${UI_COLORS[5]}" "${UI_COLORS[4]}" "${UI_COLORS[1]}" "${UI_COLORS[6]}" \
+                         "${UI_GRADIENT[@]}" "${UI_COLORS[2]}"; do
+                row+=("$color" "$block")
+            done
+        fi
+
+        cli::panel_row "$((UI_WIDTH - 1))" "${row[@]}"
+        printf '%s' "$UI_ROW"
+    done
 }
 
 cli::section() {
@@ -105,9 +198,9 @@ cli::field() {
         printf -v label '  %-12s  ' "$1"
     fi
 
-    cli::paint '1' "$label"
-    cli::paint '36' "$2"
-    printf '\n'
+    cli::paint "${UI_COLORS[UI_FIELD % ${#UI_COLORS[@]}]}" "$label"
+    UI_FIELD=$((UI_FIELD + 1))
+    printf '%s\n' "$2"
 }
 
 cli::step() {
@@ -143,11 +236,6 @@ cli::success() {
 cli::option() {
     cli::paint '1;36' "  $1)"
     printf '  %s\n' "$2"
-}
-
-cli::prompt() {
-    cli::paint '1;35' ' ::' >&2
-    printf ' %s ' "$1" >&2
 }
 
 cli::warn() {

@@ -33,3 +33,18 @@ fonts::register_catalog() {
 }
 
 fonts::register_catalog
+
+# The picker and the installer must agree on XDG's absolute-path rule.
+fonts::destinations() {
+    local data="${XDG_DATA_HOME:-}" config="${XDG_CONFIG_HOME:-}"
+
+    if [[ "$SCOPE" == system ]]; then
+        INSTALL_ROOT=/usr/local/share/fonts
+        FONTCONFIG_ROOT=/etc/fonts/conf.d
+    else
+        [[ "$data" == /* ]] || data="${HOME:-~}/.local/share"
+        [[ "$config" == /* ]] || config="${HOME:-~}/.config"
+        INSTALL_ROOT="$data/fonts"
+        FONTCONFIG_ROOT="$config/fontconfig/conf.d"
+    fi
+}

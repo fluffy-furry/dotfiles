@@ -12,6 +12,37 @@ CONFIG_MODE=""
 STARSHIP_BIN=""
 TEMP_BINARY_DIR=""
 TEMP_CONFIG=""
+FLAVOR=''
+
+starship::parse_args() {
+    while (( $# )); do
+        case "$1" in
+            --flavor|--keep-config)
+                [[ -z "$FLAVOR" ]] || cli::die 'Choose one --flavor or --keep-config.'
+                if [[ "$1" == --keep-config ]]; then
+                    FLAVOR=keep
+                else
+                    case "${2:-}" in
+                        frappe|latte|macchiato|mocha) FLAVOR="$2" ;;
+                        *) cli::die 'Choose frappe, latte, macchiato or mocha with --flavor.' ;;
+                    esac
+                    shift
+                fi
+            ;;
+            -h|--help)
+                cli::usage './scripts/install_starship.sh [options]' \
+                    'Set up Starship in Zsh with Catppuccin Powerline.' \
+                    '    --flavor NAME' 'frappe (default), latte, macchiato or mocha' \
+                    '    --keep-config' 'enable Starship without changing its configuration'
+                exit 0
+            ;;
+            *) cli::die "Unknown option: $1" ;;
+        esac
+        shift
+    done
+
+    FLAVOR="${FLAVOR:-frappe}"
+}
 
 starship::cleanup() {
     [[ -z "$TEMP_BINARY_DIR" ]] || common::exec_as_target rm -rf -- "$TEMP_BINARY_DIR" || true
@@ -122,17 +153,17 @@ starship::generate_config() {
     preset="$(common::exec_as_target "$STARSHIP_BIN" preset catppuccin-powerline)" ||
         cli::die 'This Starship binary does not support the Catppuccin Powerline preset. Upgrade Starship, then rerun.'
 
-    if ! awk -v marker="$CONFIG_MARKER" '
+    if ! awk -v marker="$CONFIG_MARKER" -v palette="catppuccin_$FLAVOR" '
         BEGIN {
             print marker
         }
 
         /^palette[[:space:]]*=/ {
-            $0 = "palette = \047catppuccin_frappe\047"
+            $0 = "palette = \047" palette "\047"
             palette_count++
         }
 
-        /^\[palettes\.catppuccin_frappe\]$/ { frappe = 1 }
+        $0 == "[palettes." palette "]" { found = 1 }
 
         {
             rounded += gsub(/\[\]/, "[]")
@@ -140,12 +171,12 @@ starship::generate_config() {
         }
 
         END {
-            if (palette_count != 1 || !frappe || !rounded) {
+            if (palette_count != 1 || !found || !rounded) {
                 exit 1
             }
         }
     ' <<< "$preset" | common::exec_as_target tee -- "$TEMP_CONFIG" >/dev/null; then
-        cli::die "Could not generate the Catppuccin Frappé config."
+        cli::die "Could not generate the catppuccin_$FLAVOR preset."
     fi
 
     common::exec_as_target chmod "$CONFIG_MODE" -- "$TEMP_CONFIG"
@@ -161,9 +192,9 @@ starship::configure_zsh() {
 }
 
 main() {
-    cli::parse_no_options './scripts/install_starship.sh [options]' \
-        'Set up Starship with the Catppuccin Frappé prompt.' "$@"
+    local display
 
+    starship::parse_args "$@"
     common::require_linux
     common::require_target_user
 
@@ -171,23 +202,39 @@ main() {
     CONFIG_PATH="${STARSHIP_CONFIG:-$TARGET_HOME/.config/starship.toml}"
 
     cli::start 'Starship prompt'
-    cli::field 'Preset' 'Catppuccin Frappé, rounded separators'
+    if [[ "$FLAVOR" == keep ]]; then
+        cli::field 'Preset' 'Keep current settings'
+    else
+        case "$FLAVOR" in
+            frappe)    display='Frappé' ;;
+            latte)     display=Latte ;;
+            macchiato) display=Macchiato ;;
+            mocha)     display=Mocha ;;
+        esac
+        cli::field 'Preset' "Catppuccin $display"
+    fi
     cli::field 'Config' "$CONFIG_PATH"
     cli::field 'Shell' "Zsh for $TARGET_USER"
 
-    starship::prepare_config_target
+    if [[ "$FLAVOR" != keep ]]; then
+        starship::prepare_config_target
+    fi
     starship::ensure_dependencies zsh
     cli::success 'Check Zsh'
 
     starship::install_binary
-    starship::generate_config
-    cli::success 'Generate prompt'
+    if [[ "$FLAVOR" != keep ]]; then
+        starship::generate_config
+        cli::success 'Generate prompt'
+    fi
 
     starship::configure_zsh
     cli::success 'Configure Zsh'
 
-    common::exec_as_target mv -fT -- "$TEMP_CONFIG" "$CONFIG_PATH"
-    cli::success "Write ${CONFIG_PATH##*/}"
+    if [[ "$FLAVOR" != keep ]]; then
+        common::exec_as_target mv -fT -- "$TEMP_CONFIG" "$CONFIG_PATH"
+        cli::success "Write ${CONFIG_PATH##*/}"
+    fi
 
     cli::summary 'Starship configured'
     cli::detail 'Start a new shell with: exec zsh'

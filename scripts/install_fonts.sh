@@ -40,11 +40,11 @@ fonts::list() {
 }
 
 fonts::usage() {
-    cli::usage './scripts/install_fonts.sh [options] FONT...' \
-        $'Install fonts from the catalog.\nUse all for every family or sf-mono for both SF Mono families.' \
+    cli::usage './scripts/install_fonts.sh [options] [FONT...]' \
+        $'With no arguments, use Space to check families and Enter to continue.\nSpecify sf-mono and sf-mono-terminal separately, or use all for every family.' \
         '    --user'           'install for the current user (default)' \
         '    --system'         'install system-wide' \
-        '    --set-default'    'prefer Apple Color Emoji (default)' \
+        '    --set-default'    'prefer Apple Color Emoji (command-line default)' \
         '    --no-set-default' 'skip Apple Color Emoji fontconfig changes' \
         '    --list'           'list available fonts'
 }
@@ -70,10 +70,9 @@ fonts::set_scope() {
 fonts::select() {
     local id
 
-    case "$1" in
-        all) set -- "${FONT_IDS[@]}" ;;
-        sf-mono) set -- sf-mono sf-mono-terminal ;;
-    esac
+    if [[ "$1" == all ]]; then
+        set -- "${FONT_IDS[@]}"
+    fi
 
     for id in "$@"; do
         [[ -n "$id" ]] || fonts::usage_error "Font names cannot be empty."
@@ -161,43 +160,31 @@ fonts::run_for_scope() {
     fi
 }
 
-fonts::xdg_home() {
-    local variable="$1" fallback="$2"
+fonts::check_xdg_home() {
+    local variable="$1"
     local directory="${!variable:-}"
 
-    if [[ "$directory" == /* ]]; then
-        printf '%s\n' "$directory"
-
-        return
-    fi
-
+    [[ "$directory" != /* ]] || return 0
     [[ -z "$directory" ]] || cli::warn "Ignoring relative $variable: $directory"
     [[ "${HOME:-}" == /* ]] || cli::die "HOME must be absolute when $variable is not set."
-
-    printf '%s/%s\n' "$HOME" "$fallback"
 }
 
 fonts::resolve_paths() {
-    if [[ "$SCOPE" == "system" ]]; then
-        INSTALL_ROOT="/usr/local/share/fonts"
-        FONTCONFIG_ROOT="/etc/fonts/conf.d"
+    if [[ "$SCOPE" == system ]]; then
         cli::field 'Scope' 'System-wide'
         cli::detail 'Privileged writes will use sudo when needed.'
+    else
+        (( EUID != 0 )) || cli::die 'Refusing a user install as root. Use --system for a system install.'
 
-        return
+        fonts::check_xdg_home XDG_DATA_HOME
+        if [[ "$EMOJI_CONFIG" == true ]]; then
+            fonts::check_xdg_home XDG_CONFIG_HOME
+        fi
+
+        cli::field 'Scope' 'Current user'
     fi
 
-    if [[ "$EUID" -eq 0 ]]; then
-        cli::die "Refusing a user install as root. Use --system for a system install."
-    fi
-
-    INSTALL_ROOT="$(fonts::xdg_home XDG_DATA_HOME '.local/share')/fonts"
-
-    if [[ "$EMOJI_CONFIG" == true ]]; then
-        FONTCONFIG_ROOT="$(fonts::xdg_home XDG_CONFIG_HOME '.config')/fontconfig/conf.d"
-    fi
-
-    cli::field 'Scope' 'Current user'
+    fonts::destinations
 }
 
 fonts::create_temp_dir() {
@@ -380,7 +367,17 @@ EOF
 main() {
     local id
 
-    fonts::parse_args "$@"
+    if (( $# == 0 )) && [[ "$UI_EMBEDDED" == false && -t 0 && -t 1 && -t 2 ]]; then
+        source "$LIB_DIR/menu.sh"
+        source "$LIB_DIR/font_menu.sh"
+        menu::wizard fonts::page
+
+        [[ "$MENU_ACTION" == apply ]] || return 0
+        SECONDS=0
+    else
+        fonts::parse_args "$@"
+    fi
+
     common::require_linux
 
     cli::start 'Font installation'

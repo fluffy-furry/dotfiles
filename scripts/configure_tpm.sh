@@ -2,6 +2,7 @@
 set -euo pipefail
 
 source "$(CDPATH= cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)/../lib/setup.sh"
+source "$LIB_DIR/menu.sh"
 
 TEMP_DIR=""
 BOOT_STAGE=""
@@ -51,40 +52,16 @@ tpm::usage() {
 }
 
 tpm::choose() {
-    local keys=123456789abcdefghijklmnoprstuvwxyz
-    local choice index
-    local -a options=("$@")
+    local MENU_BACK_LABEL=Cancel
 
     [[ -t 0 && -t 2 ]] || cli::die 'Menu selection needs terminal stdin and stderr.'
-    (( ${#options[@]} <= ${#keys} )) || cli::die 'Too many devices for the menu. Use --device.'
 
-    for (( index=0; index<${#options[@]}; index++ )); do
-        cli::option "${keys:index:1}" "${options[index]}" >&2
-    done
+    # Only the index goes to stdout. The device picker captures it in a subshell.
+    menu::page select "$1" 0 '' "${@:2}"
+    [[ "$MENU_KEY" != eof ]] || cli::die 'Input ended before a menu choice was made.'
+    [[ "$MENU_ACTION" == next ]] || return 2
 
-    printf '\n' >&2
-    cli::option q 'Quit' >&2
-    printf '\n' >&2
-
-    while true; do
-        cli::prompt 'Choice (then Enter):'
-        if ! IFS= read -r choice; then
-            printf '\n' >&2
-            cli::die 'Input ended before a menu choice was made.'
-        fi
-
-        [[ "$choice" != q && "$choice" != Q ]] || return 2
-
-        for (( index=0; index<${#options[@]}; index++ )); do
-            if [[ "$choice" == "${keys:index:1}" ]]; then
-                printf '%s\n' "$((index + 1))"
-
-                return 0
-            fi
-        done
-
-        cli::warn 'Enter one of the listed choices.'
-    done
+    printf '%s\n' "$((MENU_INDEX + 1))"
 }
 
 # Prompt status 2 is a deliberate decline; other failures remain errors.
@@ -100,28 +77,13 @@ tpm::unchanged() {
 }
 
 tpm::confirm_changes() {
-    local answer
+    local MENU_BACK_LABEL=Cancel
 
     [[ -t 0 && -t 2 ]] || cli::die 'Confirmation needs terminal stdin and stderr. Use --yes to skip it.'
 
-    # Discard typeahead, including any extra lines pasted into a previous prompt.
-    while IFS= read -r -s -N 256 -t 0.05 answer; do
-        :
-    done
-
-    while true; do
-        cli::prompt 'Apply changes? [y/N]'
-        if ! IFS= read -r answer; then
-            printf '\n' >&2
-            cli::die 'Input ended before confirmation; no changes were applied.'
-        fi
-
-        case "$answer" in
-            [yY]|[yY][eE][sS]) return 0 ;;
-            ''|[nN]|[nN][oO]) return 2 ;;
-            *) cli::warn 'Enter y or n.' ;;
-        esac
-    done
+    menu::confirm 'Apply enrollment and boot changes?'
+    [[ "$MENU_KEY" != eof ]] || cli::die 'Input ended before confirmation; no changes were applied.'
+    [[ "$MENU_ACTION" == apply ]] || return 2
 }
 
 tpm::device_row() {
@@ -145,18 +107,14 @@ tpm::device_row() {
         done <<< "$info"
     fi
 
-    if (( width == 0 )); then
-        printf '%s (%s, %s)\n' "$label" "$device_size" "$device_type"
-        if [[ -n "$mount_list" ]]; then
-            printf '      Mounted at: %s\n' "$mount_list"
-        fi
-    else
-        printf '%-*s  %-8s  %-8s  %s\n' "$width" "$label" "$device_size" "$device_type" "${mount_list:--}"
+    printf '%-*s  %s %s' "$width" "$label" "$device_size" "$device_type"
+    if [[ -n "$mount_list" ]]; then
+        printf '  Mounted at: %s' "$mount_list"
     fi
 }
 
 tpm::choose_device() {
-    local choice device label heading width=6
+    local choice device label row width=0
     local -a candidates=() rows=()
 
     mapfile -t candidates < <(blkid -t TYPE=crypto_LUKS -o device)
@@ -173,21 +131,12 @@ tpm::choose_device() {
     # Don't pad every row to match unusually long device paths.
     (( width <= 24 )) || width=24
 
-    cli::measure >&2
-    cli::section 'Select a LUKS volume' >&2
-    printf -v heading '      %-*s  %-8s  %-8s  %s' "$width" Device Size Type Mount
-    if (( ${#heading} <= UI_WIDTH )); then
-        cli::paint '1' "$heading" >&2
-        printf '\n' >&2
-    else
-        width=0
-    fi
-
     for device in "${candidates[@]}"; do
-        rows+=("$(tpm::device_row "$device" "$width")")
+        row="$(tpm::device_row "$device" "$width")"
+        rows+=("${row//[[:cntrl:]]/?}")
     done
 
-    choice="$(tpm::choose "${rows[@]}")" || return "$?"
+    choice="$(tpm::choose 'Select a LUKS volume' "${rows[@]}")" || return "$?"
 
     printf '%s\n' "${candidates[choice - 1]}"
 }
@@ -624,7 +573,7 @@ main() {
 
         printf '\n' >&2
 
-        choice="$(tpm::choose \
+        choice="$(tpm::choose 'TPM2 enrollment options' \
             'Keep current setup' \
             'Keep enrollment and repair configuration' \
             "Add TPM2 enrollment ($policy; keep existing slots)")" || {

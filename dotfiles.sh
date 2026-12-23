@@ -3,318 +3,188 @@ set -euo pipefail
 
 ROOT="$(CDPATH= cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 source "$ROOT/lib/cli.sh"
+source "$ROOT/lib/menu.sh"
+source "$ROOT/lib/tool_menu.sh"
 
 tools=()
 titles=()
-groups=()
-results=()
+pages=()
+MENU_GROUPS=()
+MENU_GROUP_COLORS=()
+MENU_DETAILS=()
+MENU_RESULTS=()
 
-menu::register() {
-    local i=$(( ${#tools[@]} + 1 ))
-
-    tools[i]="$1"
-    titles[i]="$2"
-    groups[i]="${3:-}"
+launcher::register() {
+    tools+=("$1")
+    titles+=("$2")
+    pages+=("$3")
+    MENU_DETAILS+=("$4")
+    MENU_GROUPS+=("${5:-}")
+    MENU_GROUP_COLORS+=("${6:-}")
 }
 
-menu::register configure_zsh          'Zsh history and completion' Terminal
-menu::register install_starship       'Starship prompt'
-menu::register install_fonts          'Fonts'
+launcher::register configure_zsh 'Zsh history and completion' tools::zsh 'Ctrl+R search, Ctrl+P/N recall' Terminal '1;33'
+launcher::register install_starship 'Starship prompt' tools::starship 'Catppuccin Powerline'
+launcher::register install_fonts Fonts fonts::page 'JetBrains, SF Mono, Apple Emoji'
 
-menu::register install_pyenv          'pyenv' Development
-menu::register fix_ida_pro_9_0        'IDA Pro 9.0 dependencies'
-menu::register install_ida_pro_python 'Python for IDA Pro'
+launcher::register install_pyenv pyenv tools::pyenv 'Python versions and shell setup' Development '1;32'
+launcher::register fix_ida_pro_9_0 'IDA Pro 9.0 dependencies' tools::dependencies 'Qt packages and optional PATH'
+launcher::register install_ida_pro_python 'Python for IDA Pro' tools::python 'Build and register with pyenv'
 
-menu::register configure_tpm          'TPM2 disk unlock' System
+launcher::register configure_tpm 'TPM2 disk unlock' tools::tpm 'LUKS2 volumes and dracut' System '1;35'
 
-# Only the preview is shell-escaped. The launcher executes the original argument array.
-menu::command() {
-    local name="$1"
-    shift
+launcher::header() {
+    local distro=Linux name='' version='' key value packages='not detected' prompt='not detected' manager
 
-    program=("$ROOT/scripts/$name.sh")
-
-    if [[ "$name" == configure_tpm && "$EUID" -ne 0 ]]; then
-        program=(sudo -- "${program[@]}")
-    fi
-
-    printf -v standalone '%q ' "${program[@]}" "$@"
-    standalone="${standalone% }"
-}
-
-menu::show() {
-    local i result color standalone
-    local -a program
-
-    cli::measure
-
-    for i in "${!tools[@]}"; do
-        if [[ -n "${groups[i]}" ]]; then
-            cli::section "${groups[i]}"
-        fi
-
-        result="${results[i]:-}"
-
-        if [[ -n "$result" ]]; then
-            case "$result" in
-                ok*)     color='1;32' ;;
-                failed*) color='1;31' ;;
-                *)       color='1;33' ;;
+    if [[ -r /etc/os-release ]]; then
+        while IFS='=' read -r key value; do
+            value="${value#\"}"
+            value="${value%\"}"
+            case "$key" in
+                NAME) name="$value" ;;
+                VERSION_ID) version="$value" ;;
             esac
-
-            cli::status "  $i) " "${titles[i]}" "$result" "$color"
-        else
-            cli::option "$i" "${titles[i]}"
-        fi
-
-        if [[ "${1:-}" == --list ]]; then
-            case "${tools[i]}" in
-                install_fonts) menu::command install_fonts --list ;;
-                *)             menu::command "${tools[i]}" ;;
-            esac
-
-            cli::detail "  $standalone"
-        fi
-    done
-}
-
-menu::read() {
-    cli::prompt "$1"
-
-    if ! IFS= read -r REPLY; then
-        printf '\n' >&2
-        exit 0
+        done < /etc/os-release
+        distro="${name:-Linux}${version:+ $version}"
     fi
 
-    case "$REPLY" in
-        q|Q) exit 0 ;;
-        b|B) return 1 ;;
-    esac
-}
-
-menu::pick() {
-    local prompt="$1" label n=0
-    shift
-
-    for label in "$@"; do
-        n=$((n + 1))
-        cli::option "$n" "$label"
-    done
-
-    while menu::read "$prompt"; do
-        if [[ "$REPLY" =~ ^[1-9]$ ]] && (( REPLY <= n )); then
-            return 0
-        fi
-
-        cli::warn 'Choose a number from the list or press b to go back.'
-    done
-
-    return 1
-}
-
-menu::fonts() {
-    local id label selected
-    local -a labels=()
-
-    if (( BASH_VERSINFO[0] < 4 )); then
-        cli::error 'The font installer needs Bash 4 or newer.'
-        return 1
-    fi
-
-    source "$ROOT/lib/font_catalog.sh"
-
-    for id in "${FONT_IDS[@]}"; do
-        label="${FONT_LABEL[$id]}"
-
-        if [[ "$id" == sf-mono ]]; then
-            label+=' and Terminal'
-        fi
-
-        labels+=("$label")
-    done
-
-    menu::pick 'Font:' "${labels[@]}" 'All fonts' || return
-    selected="${FONT_IDS[REPLY - 1]:-all}"
-
-    menu::pick 'Install for:' 'My account' 'All users with sudo' || return
-
-    if [[ "$REPLY" == 2 ]]; then
-        args+=(--system)
-    else
-        args+=(--user)
-    fi
-
-    if [[ "$selected" == all || "$selected" == apple-emoji ]]; then
-        menu::pick 'Emoji preference:' 'Leave fontconfig alone' 'Prefer Apple Color Emoji' || return
-
-        if [[ "$REPLY" == 1 ]]; then
-            args+=(--no-set-default)
-        fi
-    fi
-
-    args+=("$selected")
-}
-
-menu::python() {
-    cli::detail 'Requires pyenv. Building Python can take several minutes.'
-
-    while true; do
-        menu::read 'Python version [latest stable 3]:' || return
-        [[ -n "$REPLY" ]] || break
-
-        if [[ "$REPLY" =~ ^[0-9]+\.[0-9]+(\.[0-9]+)?$ ]]; then
-            args+=("$REPLY")
+    for manager in apt-get dnf pacman zypper apk yum; do
+        if command -v "$manager" >/dev/null 2>&1; then
+            packages="$manager"
             break
         fi
-
-        cli::warn 'Enter a version such as 3.12 or 3.12.5.'
     done
 
-    menu::read 'IDA directory [auto-detect]:' || return
-
-    if [[ -n "$REPLY" ]]; then
-        args+=(--ida-dir "$REPLY")
+    # A child Bash cannot inspect its parent's prompt function. Use only shell integration hints.
+    if [[ -n "${STARSHIP_SHELL:-}" && -z "${POSH_SHELL:-}" ]]; then
+        prompt=Starship
+    elif [[ -n "${POSH_SHELL:-}" && -z "${STARSHIP_SHELL:-}" ]]; then
+        prompt='Oh My Posh'
     fi
 
-    menu::pick 'Build:' 'Reuse a matching build if present' 'Rebuild the IDA Python version' || return
-
-    if [[ "$REPLY" == 2 ]]; then
-        args+=(--rebuild)
-    fi
-
-    menu::pick 'Output:' 'Normal' 'Verbose build log' || return
-
-    if [[ "$REPLY" == 2 ]]; then
-        args+=(--verbose)
-    fi
+    cli::measure
+    cli::logo Shell "Bash ${BASH_VERSINFO[0]}.${BASH_VERSINFO[1]}" Distro "$distro" Packages "$packages" Prompt "$prompt"
 }
 
-menu::prepare() {
-    case "$1" in
-        configure_zsh)
-            cli::detail 'Enable completion menus. Keep up to 1,000,000 commands in history.'
-            cli::detail 'Ctrl+R searches history. Ctrl+P and Ctrl+N match the command prefix.'
-        ;;
+launcher::list() {
+    local i command
 
-        install_starship)
-            cli::detail 'Install Starship and enable the Catppuccin Frappé prompt in Zsh.'
-            cli::detail 'Missing tools may need apt. Icons need a Nerd Font.'
-        ;;
+    cli::measure
+    for i in "${!tools[@]}"; do
+        if [[ -n "${MENU_GROUPS[i]}" ]]; then cli::section "${MENU_GROUPS[i]}"; fi
+        cli::option "$((i + 1))" "${titles[i]}"
 
-        install_fonts)
-            menu::fonts || return
-        ;;
-
-        install_pyenv)
-            cli::detail 'Install missing build packages with apt. Install or update ~/.pyenv.'
-            menu::pick 'Initialize pyenv in:' 'My login shell' 'Both Bash and Zsh' || return
-
-            if [[ "$REPLY" == 2 ]]; then
-                args+=(--all-shells)
-            fi
-        ;;
-
-        fix_ida_pro_9_0)
-            cli::detail 'Install libxcb-cursor0 and qtwayland5 with apt.'
-            menu::pick 'Shell setup:' 'Leave PATH alone' 'Add ~/idapro-9.0 to PATH' || return
-
-            if [[ "$REPLY" == 2 ]]; then
-                args+=(--path)
-            fi
-        ;;
-
-        install_ida_pro_python)
-            menu::python || return
-        ;;
-
-        configure_tpm)
-            cli::detail 'Select a LUKS2 volume after sudo. Review boot changes before enrollment.'
-            cli::warn 'Keep your recovery key handy.'
-
-            menu::pick 'PCR policy:' 'Systemd default' 'Bind to PCR 7' || return
-
-            if [[ "$REPLY" == 2 ]]; then
-                args+=(--pcr7)
-            fi
-        ;;
-    esac
-}
-
-menu::run() {
-    local i="$1" name="${tools[$1]}" standalone start rc=0
-    local -a args=(--from-menu) program
-
-    cli::section "${titles[i]}"
-    cli::detail 'b) Back to menu    q) Quit'
-    menu::prepare "$name" || return 0
-
-    menu::command "$name" "${args[@]:1}"
-    cli::field 'Standalone' "$standalone"
-
-    while true; do
-        menu::read 'Run this tool? [y/N]' || return 0
-
-        case "$REPLY" in
-            [yY]|[yY][eE][sS]) break ;;
-            ''|[nN]|[nN][oO])  return 0 ;;
-            *)                 cli::warn 'Enter y or n.' ;;
+        printf -v command '%q' "$ROOT/scripts/${tools[i]}.sh"
+        case "${tools[i]}" in
+            install_fonts) command+=' --list' ;;
+            configure_tpm) (( EUID == 0 )) || command="sudo -- $command" ;;
         esac
+        cli::detail "  $command"
     done
+}
+
+# Convert the approved choices only at the process boundary. Each installer owns
+# its traps, privileges and strict mode, and receives literal arguments, not shell text.
+launcher::apply() {
+    local i="$1" name="${tools[$1]}" start rc=0
+    local -a program=("$ROOT/scripts/$name.sh") args=(--from-menu)
 
     if [[ "$(uname -s)" != Linux ]]; then
         cli::error 'Run this tool on Linux.'
+        MENU_RESULTS[i]='failed'
         return 0
     fi
 
-    # A child owns its traps, strict mode, locks and umask. Keep its terminal attached.
+    case "$name" in
+        install_starship)
+            if [[ "$flavor" == keep ]]; then args+=(--keep-config); else args+=(--flavor "$flavor"); fi
+        ;;
+        install_fonts)
+            args+=("--$SCOPE")
+            [[ "$EMOJI_CONFIG" == true ]] || args+=(--no-set-default)
+            args+=("${SELECTED_FONTS[@]}")
+        ;;
+        install_pyenv) (( MENU_FOCUS[0] == 0 )) || args+=(--all-shells) ;;
+        fix_ida_pro_9_0) (( MENU_FOCUS[0] == 0 )) || args+=(--path) ;;
+        install_ida_pro_python)
+            [[ -z "$version" ]] || args+=("$version")
+            [[ -z "$directory" ]] || args+=(--ida-dir "$directory")
+            (( MENU_FOCUS[2] == 0 )) || args+=(--rebuild)
+            (( MENU_FOCUS[3] == 0 )) || args+=(--verbose)
+        ;;
+        configure_tpm)
+            (( MENU_FOCUS[0] == 0 )) || args+=(--pcr7)
+            (( EUID == 0 )) || program=(sudo -- "${program[@]}")
+        ;;
+    esac
+
+    cli::measure
+    cli::section "${titles[i]}"
     start=$SECONDS
     "${program[@]}" "${args[@]}" || rc=$?
 
     case "$name:$rc" in
-        *:0)              results[i]="ok  $((SECONDS - start))s" ;;
-        configure_tpm:20) results[i]=cancelled ;;
-        configure_tpm:21) results[i]=unchanged ;;
-        *)                results[i]="failed  $rc" ;;
+        *:0)              MENU_RESULTS[i]="ok  $((SECONDS - start))s" ;;
+        configure_tpm:20) MENU_RESULTS[i]=cancelled ;;
+        configure_tpm:21) MENU_RESULTS[i]=unchanged ;;
+        *)                MENU_RESULTS[i]="failed  $rc" ;;
+    esac
+}
+
+launcher::open() {
+    local i="$1" flavor='' version='' directory=''
+    local SCOPE EMOJI_CONFIG INSTALL_ROOT FONTCONFIG_ROOT
+    local -a SELECTED_FONTS=() MENU_FOCUS=()
+
+    if [[ "${tools[i]}" == install_fonts ]]; then
+        if (( BASH_VERSINFO[0] < 4 )); then
+            cli::error 'The font installer needs Bash 4 or newer.'
+            return 0
+        fi
+        source "$ROOT/lib/font_catalog.sh"
+        source "$ROOT/lib/font_menu.sh"
+    fi
+
+    menu::wizard "${pages[i]}"
+
+    case "$MENU_ACTION" in
+        quit) exit 0 ;;
+        back) return 0 ;;
+        cancel)
+            MENU_RESULTS[i]=cancelled
+            cli::outcome Cancelled 'No settings changed.'
+        ;;
+        apply) launcher::apply "$i" ;;
     esac
 }
 
 main() {
+    local cursor=0
     (( $# <= 1 )) || cli::die 'Use --list or --help, or run without arguments.'
 
     case "${1:-}" in
         -h|--help)
             cli::usage './dotfiles.sh [options]' \
-                'Choose a Linux setup tool. Review its options before running it.' \
+                'Choose a Linux setup tool and review its changes.' \
                 '    --list' 'show tools and standalone commands'
+            cli::detail 'Up/Down moves, Space checks a box, and A toggles all.'
+            cli::detail 'Enter continues. Esc goes back one page. Q quits.'
+            cli::detail 'Select Apply changes and press Enter to run. Cancel is the default.'
             return
         ;;
-
-        --list)
-            menu::show --list
-            return
-        ;;
-
+        --list) launcher::list; return ;;
         '') ;;
         *) cli::die "Unknown option: $1" ;;
     esac
 
-    [[ -t 0 && -t 1 && -t 2 ]] || cli::die 'The menu needs a terminal. Use --list for standalone commands.'
-
-    cli::measure
-    cli::logo
+    menu::require_terminal 'Use --list for standalone commands.'
+    launcher::header
 
     while true; do
-        menu::show
-        printf '\n'
-        cli::option q 'Quit'
-
-        menu::read 'Choose a tool:' || continue
-
-        if [[ "$REPLY" =~ ^[1-9]$ ]] && (( REPLY <= ${#tools[@]} )); then
-            menu::run "$REPLY"
-        else
-            cli::warn 'Choose a tool by number or press q to quit.'
-        fi
+        menu::page home '' "$cursor" '' "${titles[@]}" Quit
+        cursor=$MENU_INDEX
+        [[ "$MENU_ACTION" == next && "$cursor" -lt "${#tools[@]}" ]] || return 0
+        launcher::open "$cursor"
     done
 }
 
