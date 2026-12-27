@@ -2,123 +2,74 @@
 set -euo pipefail
 
 source "$(CDPATH= cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)/../lib/setup.sh"
-
-(( BASH_VERSINFO[0] >= 4 )) || cli::die 'install_fonts.sh requires Bash 4 or newer.'
-
+source "$LIB_DIR/download.sh"
 source "$LIB_DIR/font_catalog.sh"
 source "$LIB_DIR/font_status.sh"
-source "$LIB_DIR/font_transaction.sh"
 source "$LIB_DIR/font_menu.sh"
-source "$LIB_DIR/download.sh"
 
 MODE=menu
 SCOPE=''
-EMOJI_PREFERENCE=''
-EMOJI_CONFIG=true
+TEMP_DIR=''
+SET_DEFAULT_EMOJI=true
 
-declare -a SELECTED_FONTS=() FONT_SCOPES=() COLLECTED_FILES=()
-declare -A SELECTED_FONT_SET=() REMOVABLE=()
-
-fonts::list() {
-    local id label
-
-    cli::start 'Available fonts'
-    cli::detail 'Latest stable releases'
-
-    for id in "${FONT_IDS[@]}"; do
-        if cli::terminal && (( UI_WIDTH < 56 )); then
-            cli::paint '1;36' "  $id"
-            printf '\n    %s\n    %s\n' "${FONT_LABEL[$id]}" "${FONT_REPOSITORY[$id]}"
-        else
-            printf -v label '  %-16s' "$id"
-            cli::paint '1;36' "$label"
-            printf '  %s\n%20s%s\n' "${FONT_LABEL[$id]}" '' "${FONT_REPOSITORY[$id]}"
-        fi
-    done
-}
+declare -a SELECTED_FONTS=()
+declare -a FONT_SCOPES=()
 
 fonts::usage() {
     cli::usage './scripts/install_fonts.sh [options] [FONT...]' \
-        $'With no arguments, use Space to check families and Enter to continue.\nSpecify sf-mono and sf-mono-terminal separately, or use all for every family.' \
-        '    --user'           'manage fonts for the current user (default)' \
-        '    --system'         'manage fonts system-wide' \
-        '    --set-default'    'prefer Apple Color Emoji (command-line default)' \
-        '    --no-set-default' 'leave Apple Color Emoji fontconfig unchanged' \
-        '    --remove'         'move managed files to a recovery folder' \
-        '    --yes'            'apply explicit selections without confirmation' \
-        '    --status'         'check user and system fonts' \
-        '    --list'           'list available fonts'
+        'Install or remove fonts. Name fonts by ID, or use "all".' \
+        '--user' 'install for the current user (default)' \
+        '--system' 'install for all users' \
+        '--no-set-default' 'keep the current emoji font as the default' \
+        '--remove' 'remove the named fonts' \
+        '--yes' 'do not ask' \
+        '--status' 'check installed fonts' \
+        '--list' 'show font IDs'
 }
 
-fonts::usage_error() {
-    cli::error "$*"
-    printf '\n' >&2
-    fonts::usage >&2
-
-    exit 2
-}
-
-fonts::set_scope() {
-    local requested_scope="$1"
-
-    if [[ -n "$SCOPE" && "$SCOPE" != "$requested_scope" ]]; then
-        fonts::usage_error "Choose either --user or --system, not both."
-    fi
-
-    SCOPE="$requested_scope"
-}
-
-fonts::select() {
+fonts::list() {
     local id
 
-    if [[ "$1" == all ]]; then
-        set -- "${FONT_IDS[@]}"
-    fi
-
-    for id in "$@"; do
-        [[ "$id" =~ ^[a-z-]+$ && -n "${FONT_LABEL[$id]+registered}" ]] || fonts::usage_error "Unknown font: $id"
-
-        if [[ -z "${SELECTED_FONT_SET[$id]+selected}" ]]; then
-            SELECTED_FONT_SET["$id"]=true
-            SELECTED_FONTS+=("$id")
-        fi
+    for id in "${FONT_IDS[@]}"; do
+        printf '%-18s %s\n' "$id" "${FONT_LABEL[$id]}"
     done
 }
 
-fonts::parse_args() {
-    local argument
+fonts::selected() {
+    [[ " ${SELECTED_FONTS[*]} " == *" $1 "* ]]
+}
 
+fonts::select() {
+    local id="$1"
+
+    if [[ "$id" == all ]]; then
+        SELECTED_FONTS=("${FONT_IDS[@]}")
+
+        return
+    fi
+
+    [[ " ${FONT_IDS[*]} " == *" $id "* ]] || cli::die "Unknown font: $id. See --list."
+
+    if ! fonts::selected "$id"; then
+        SELECTED_FONTS+=("$id")
+    fi
+}
+
+fonts::parse_args() {
     while (( $# )); do
         case "$1" in
-            --user|--system) fonts::set_scope "${1#--}" ;;
-            --set-default|--emoji-config) EMOJI_PREFERENCE=true ;;
-            --no-set-default|--no-emoji-config) EMOJI_PREFERENCE=false ;;
             --remove) OPERATION=remove ;;
             --yes) MODE=yes ;;
 
-            --list)
-                fonts::list
-
-                exit 0
+            --user|--system)
+                [[ -z "$SCOPE" || "$SCOPE" == "${1#--}" ]] || cli::die 'Use either --user or --system.'
+                SCOPE="${1#--}"
             ;;
 
-            -h|--help)
-                fonts::usage
+            --set-default|--emoji-config) SET_DEFAULT_EMOJI=true ;;
+            --no-set-default|--no-emoji-config) SET_DEFAULT_EMOJI=false ;;
 
-                exit 0
-            ;;
-
-            --)
-                shift
-
-                for argument in "$@"; do
-                    fonts::select "$argument"
-                done
-
-                break
-            ;;
-
-            -*) fonts::usage_error "Unknown option: $1" ;;
+            -*) cli::die "Unknown option: $1" ;;
             *) fonts::select "$1" ;;
         esac
 
@@ -126,13 +77,15 @@ fonts::parse_args() {
     done
 
     if (( ${#SELECTED_FONTS[@]} )); then
-        [[ "$MODE" == yes ]] || MODE=review
         SCOPE="${SCOPE:-user}"
-    elif [[ "$MODE" == yes || ! -t 0 || ! -t 1 || ! -t 2 ]]; then
-        fonts::usage_error 'Specify font IDs or all. Use --yes for unattended setup.'
+
+        if [[ "$MODE" == menu ]]; then
+            MODE=review
+        fi
+    elif [[ "$MODE" == yes ]]; then
+        cli::die '--yes needs font names, or "all".'
     fi
 
-    EMOJI_CONFIG="${EMOJI_PREFERENCE:-true}"
     if [[ -n "$SCOPE" ]]; then
         FONT_SCOPES=("$SCOPE")
     elif (( EUID == 0 )); then
@@ -144,166 +97,102 @@ fonts::parse_args() {
 
 fonts::choose() {
     local scope id
-    local -a available=()
+    local -a installed=()
 
     for scope in "${FONT_SCOPES[@]}"; do
-        if [[ "$scope" == user ]]; then
-            (( EUID != 0 )) || cli::die 'Run as your user to manage personal fonts, or specify --system.'
-            [[ "${HOME:-}" == /* && "$HOME" != / ]] || cli::die 'Expected an absolute home directory.'
+        if [[ "$scope" == user ]] && (( EUID == 0 )); then
+            cli::die 'Run without sudo, or use --system.'
         fi
 
         fonts::scan "$scope"
-        REMOVABLE[$scope]=false
-        for id in "${FONT_IDS[@]}"; do
-            if fonts::removable "$scope" "$id"; then
-                REMOVABLE[$scope]=true
-                CAN_REMOVE=true
-            fi
-        done
+
+        if fonts::any_installed "$scope"; then
+            CAN_REMOVE=true
+        fi
     done
 
     if [[ "$OPERATION" == remove ]]; then
-        if [[ "$MODE" != menu ]]; then
-            [[ "${FONT_RECORD_ID[$SCOPE]}" != unsafe ]] || cli::die "Unsafe font record: $FONT_RECORD"
-            for id in "${SELECTED_FONTS[@]}"; do
-                if fonts::removable "$SCOPE" "$id"; then available+=("$id"); fi
-            done
-            SELECTED_FONTS=()
-            SELECTED_FONT_SET=()
-            for id in "${available[@]}"; do fonts::select "$id"; done
-        fi
+        for id in "${SELECTED_FONTS[@]}"; do
+            if (( ${FONT_COUNTS[$SCOPE:$id]} > 0 )); then
+                installed+=("$id")
+            fi
+        done
 
-        if [[ "$CAN_REMOVE" == false || ( "$MODE" != menu && "${#available[@]}" == 0 ) ]]; then
-            cli::summary 'No matching managed font files to remove'
+        SELECTED_FONTS=("${installed[@]}")
+
+        if [[ "$CAN_REMOVE" == false || ( "$MODE" != menu && ${#installed[@]} == 0 ) ]]; then
+            printf 'Nothing to remove.\n'
+
             exit 0
         fi
     fi
 
+    fonts::use_scope "${FONT_SCOPES[0]}"
+
     menu::wizard "$MODE" Fonts \
-        'Install or repair' fonts::page 3 \
-        'Remove families' fonts::page 3
+        Install fonts::page 1 \
+        Remove fonts::page 1
 }
 
-fonts::check_requirements() {
-    local command_name id
-    local -a commands=(cmp fc-cache flock install mkdir mktemp mv rm rmdir sha256sum stat)
+fonts::run_for_scope() {
+    if [[ "$SCOPE" == system ]]; then
+        common::run_privileged "$@"
+    else
+        "$@"
+    fi
+}
 
-    if [[ "$OPERATION" == install ]]; then
-        commands+=(curl fc-scan find)
-        for id in "${SELECTED_FONTS[@]}"; do
-            if [[ "${FONT_ASSET[$id]}" == *.tar.xz ]]; then
-                commands+=(tar xz)
-                break
-            fi
-        done
+fonts::require_tools() {
+    local xz=xz
+
+    if command -v apt-get >/dev/null 2>&1; then
+        xz=xz-utils
     fi
 
-    [[ "$SCOPE" != system || "$EUID" -eq 0 ]] || commands+=(sudo)
-
-    for command_name in "${commands[@]}"; do
-        command -v "$command_name" >/dev/null 2>&1 ||
-            cli::die "Missing required command: $command_name"
-    done
+    packages::require curl fontconfig tar "$xz"
 }
 
-fonts::create_temp_dir() {
-    local temp_root="${TMPDIR:-/tmp}" directory
+# Check the family name, so a changed archive cannot install some other font.
+fonts::verify() {
+    local id="$1" file="$2" families
 
-    if (( EUID == 0 )); then temp_root=/tmp; fi
-    if [[ "$temp_root" != /* || ! -d "$temp_root" ]]; then
-        cli::warn "Ignoring unusable TMPDIR: $temp_root"
-        temp_root="/tmp"
-    fi
+    families="$(fc-scan --format='%{family}\n' "$file")" || cli::die "Not a font: ${file##*/}"
+    families=",${families//$'\n'/,},"
 
-    temp_root="${temp_root%/}"
-    temp_root="${temp_root:-/tmp}"
-
-    directory="$(mktemp -d "$temp_root/dotfiles-fonts.XXXXXXXX")" ||
-        cli::die "Could not create a temporary directory under $temp_root."
-    [[ "${directory%/*}" == "$temp_root" && "${directory##*/}" == dotfiles-fonts.???????? &&
-       -d "$directory" && ! -L "$directory" && -O "$directory" ]] ||
-        cli::die "Unexpected temporary directory: $directory"
-    TEMP_DIR="$directory"
+    [[ "$families" == *",${FONT_LABEL[$id]},"* ]] || cli::die "${file##*/} is not ${FONT_LABEL[$id]}."
 }
 
-fonts::collect_files() {
-    local font_file
-
-    COLLECTED_FILES=()
-
-    while IFS= read -r -d '' font_file; do
-        COLLECTED_FILES+=("$font_file")
-    done < "$TEMP_DIR/$1.files"
-}
-
-fonts::verify_font_file() {
-    local id="$1"
-    local font_file="$2"
-    local expected_family="${FONT_LABEL[$id]}"
-    local reported_families
-
-    [[ -f "$font_file" && ! -L "$font_file" && -s "$font_file" && "$(stat -c %h -- "$font_file")" == 1 ]] ||
-        cli::die "Invalid downloaded font: ${font_file##*/}"
-
-    reported_families="$(fc-scan --format='%{family}\n' "$font_file")" ||
-        cli::die "Could not read font metadata from ${font_file##*/}."
-
-    reported_families="${reported_families//$'\n'/,}"
-
-    [[ ",$reported_families," == *",$expected_family,"* ]] ||
-        cli::die "Unexpected family in ${font_file##*/}: ${reported_families:-unknown}"
-}
-
+# Download and check one family. Nothing is installed until every family has passed.
 fonts::prepare() {
-    local id="$1"
-    local stage_dir="$TEMP_DIR/stage-$id"
-    local asset="${FONT_ASSET[$id]}"
-    local download_url="https://github.com/${FONT_REPOSITORY[$id]}/releases/latest/download/$asset"
-    local payload="$stage_dir/$asset"
-    local font_file basename
-    local -A basenames=()
+    local id="$1" file
+    local asset="${FONT_ASSET[$id]}" stage="$TEMP_DIR/$id" archive
+    local url="https://github.com/${FONT_REPOSITORY[$id]}/releases/latest/download/$asset"
+    local -a files=()
 
-    mkdir -- "$stage_dir"
-    if [[ "$asset" == *.tar.xz ]]; then
-        mkdir -- "$TEMP_DIR/download-$id"
-        payload="$TEMP_DIR/download-$id/$asset"
-    fi
+    mkdir -- "$stage" "$stage/unpacked"
+    archive="$stage/$asset"
 
-    cli::step "Downloading ${FONT_LABEL[$id]}"
-    common::curl_https "$download_url" --output "$payload" ||
-        cli::die "Download failed: $asset"
+    common::download "${FONT_LABEL[$id]}" "$url" "$archive" || cli::die "$asset download failed."
 
     if [[ "$asset" == *.tar.xz ]]; then
-        tar --extract --xz --file="$payload" --directory="$stage_dir" \
-            --no-same-owner --no-same-permissions ||
-            cli::die "Could not extract the ${FONT_LABEL[$id]} archive."
+        tar --extract --xz --file="$archive" --directory="$stage/unpacked" --no-same-owner ||
+            cli::die "Could not unpack $asset."
+    else
+        mv -- "$archive" "$stage/unpacked/"
     fi
 
-    find "$stage_dir" -type f -name "${FONT_GLOB[$id]}" -print0 > "$TEMP_DIR/$id.files" ||
-        cli::die "Could not list the staged ${FONT_LABEL[$id]} files."
+    mkdir -- "$stage/files"
+    mapfile -d '' -t files < <(find "$stage/unpacked" -type f -name "${FONT_GLOB[$id]}" -print0)
+    (( ${#files[@]} )) || cli::die "No fonts found in $asset."
 
-    fonts::collect_files "$id"
-
-    if [[ "${#COLLECTED_FILES[@]}" -eq 0 ]]; then
-        cli::die "No matching font files were found for ${FONT_LABEL[$id]}."
-    fi
-
-    for font_file in "${COLLECTED_FILES[@]}"; do
-        basename="${font_file##*/}"
-        [[ "$basename" =~ ^[a-zA-Z0-9_-]+\.(otf|ttf)$ ]] || cli::die 'Unexpected font filename.'
-
-        [[ -z "${basenames[$basename]+seen}" ]] ||
-            cli::die "Duplicate font filename in ${FONT_LABEL[$id]}: $basename"
-
-        basenames["$basename"]=true
-        fonts::verify_font_file "$id" "$font_file"
+    for file in "${files[@]}"; do
+        fonts::verify "$id" "$file"
+        mv -- "$file" "$stage/files/"
     done
-
-    cli::success "Validate ${FONT_LABEL[$id]}"
 }
 
-fonts::prepare_apple_config() {
-    cat > "$TEMP_DIR/$APPLE_CONFIG_NAME" <<'EOF'
+fonts::write_emoji_config() {
+    cat <<'XML'
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE fontconfig SYSTEM "fonts.dtd">
 <fontconfig>
@@ -332,69 +221,112 @@ fonts::prepare_apple_config() {
     </edit>
   </match>
 </fontconfig>
-EOF
+XML
+}
+
+fonts::install_emoji_config() {
+    local new="$TEMP_DIR/$EMOJI_CONFIG_NAME"
+
+    fonts::write_emoji_config > "$new"
+
+    if cmp -s -- "$new" "$EMOJI_CONFIG"; then
+        return 0
+    fi
+
+    # Keep a copy of a config that was edited by hand.
+    fonts::run_for_scope install -D -m 0644 --backup=simple --suffix=.bak -- "$new" "$EMOJI_CONFIG"
+}
+
+fonts::copy_files() {
+    local id directory
+
+    for id in "${SELECTED_FONTS[@]}"; do
+        directory="$INSTALL_ROOT/${FONT_DESTINATION[$id]}"
+
+        fonts::run_for_scope install -d -m 0755 -- "$directory" || return 1
+        fonts::run_for_scope install -m 0644 -t "$directory" -- "$TEMP_DIR/$id/files"/* || return 1
+    done
+
+    if fonts::selected apple-emoji && [[ "$SET_DEFAULT_EMOJI" == true ]]; then
+        fonts::install_emoji_config || return 1
+    fi
+
+    fonts::run_for_scope fc-cache -f "$INSTALL_ROOT"
 }
 
 fonts::install() {
-    local id file destination
+    local id
 
-    fonts::create_temp_dir
-    for id in "${SELECTED_FONTS[@]}"; do fonts::prepare "$id"; done
-    if [[ "$EMOJI_CONFIG" == true ]]; then fonts::prepare_apple_config; fi
+    fonts::require_tools
 
-    fonts::lock
+    TEMP_DIR="$(mktemp -d)"
+    trap 'rm -rf -- "$TEMP_DIR"' EXIT
+
     for id in "${SELECTED_FONTS[@]}"; do
-        destination="$INSTALL_ROOT/${FONT_DESTINATION[$id]}"
-        fonts::collect_files "$id"
-        for file in "${COLLECTED_FILES[@]}"; do
-            fonts::stage_file "$file" "$destination/${file##*/}"
-        done
+        fonts::prepare "$id"
     done
 
-    if [[ "$EMOJI_CONFIG" == true ]]; then
-        fonts::stage_file "$TEMP_DIR/$APPLE_CONFIG_NAME" "$FONTCONFIG_ROOT/$APPLE_CONFIG_NAME"
-    fi
-    fonts::publish "${FONT_PENDING[@]}"
+    cli::run "$INSTALL_ROOT" fonts::copy_files || exit 1
 }
 
 fonts::remove() {
     local id
 
-    fonts::lock
     for id in "${SELECTED_FONTS[@]}"; do
-        fonts::take "$id" "$INSTALL_ROOT/${FONT_DESTINATION[$id]}"
+        fonts::find_installed "$id"
+
+        fonts::run_for_scope rm -f -- "${FONT_FILES[@]}"
+        fonts::run_for_scope rmdir --ignore-fail-on-non-empty -- "$INSTALL_ROOT/${FONT_DESTINATION[$id]}"
+
+        if [[ "$id" == apple-emoji && "$SET_DEFAULT_EMOJI" == true && -f "$EMOJI_CONFIG" ]]; then
+            fonts::run_for_scope rm -f -- "$EMOJI_CONFIG"
+        fi
+
+        cli::success "removed ${FONT_LABEL[$id]}"
     done
-    if [[ "$EMOJI_CONFIG" == true ]]; then fonts::take config "$FONTCONFIG_ROOT"; fi
-    (( ${#FONT_TARGETS[@]} )) || cli::die 'No verified font files selected.'
+
+    if [[ -d "$INSTALL_ROOT" ]]; then
+        cli::run 'font cache' fonts::run_for_scope fc-cache -f "$INSTALL_ROOT" || exit 1
+    fi
 }
 
 main() {
-    if [[ $# == 1 && "$1" == --status ]]; then
-        common::require_linux
+    case "${1:-}" in
+        --list)
+            fonts::list
+
+            return
+        ;;
+
+        -h|--help)
+            fonts::usage
+
+            return
+        ;;
+    esac
+
+    common::require_linux
+
+    if [[ "${1:-}" == --status ]]; then
         fonts::status
+
         return
     fi
 
     fonts::parse_args "$@"
-    common::require_linux
     fonts::choose
 
-    cli::start 'Font setup'
-    fonts::check_requirements
-    cli::success 'Check dependencies'
+    cli::start Fonts
 
-    trap fonts::cleanup EXIT
-    trap 'exit 129' HUP
-    trap 'exit 130' INT
-    trap 'exit 131' QUIT
-    trap 'exit 143' TERM
+    if [[ "$SCOPE" == system ]]; then
+        packages::sudo
+    fi
 
     if [[ "$OPERATION" == remove ]]; then
         fonts::remove
     else
         fonts::install
     fi
-    fonts::commit
 }
 
 main "$@"

@@ -1,259 +1,228 @@
 #!/usr/bin/env bash
 
-source "$LIB_DIR/state.sh"
+# Add and remove marked blocks in shell startup files.
+#
+# A script sets PROFILE_TOOL and defines:
+#   profile::block OPTION    set BLOCK to the lines to add
+#   profile::is_personal     true if CONTENT already does this without our block
 
-ZSH_DIR="${ZDOTDIR:-$HOME}"
+ZSH_DIR="${ZDOTDIR:-${HOME:-}}"
 ZSHRC="${ZSH_DIR%/}/.zshrc"
-PROFILES=()
-OPTIONS=()
+
+PROFILE_FILES=()
+PROFILE_OPTIONS=()
+PROFILE_STATES=()
 
 profile::add() {
-    PROFILES+=("$1")
-    OPTIONS+=("${2:--}")
+    PROFILE_FILES+=("$1")
+    PROFILE_OPTIONS+=("${2:-}")
 }
 
-# All tools share one receipt per startup file. An atomic rewrite changes its
-# inode, so keeping separate copies of the inode would invalidate other tools.
-profile::read_record() {
-    local key padding hash option id origin
-    local -A seen=()
-    ORIGIN="${CURRENT#* }"
-    SAVED_OPTION=''
-    OTHER_ENTRIES=''
-    [[ "$CURRENT" != absent ]] || ORIGIN=created
-    [[ "$RECORD_STATE" != absent ]] || return 0
+# Unlike $(<file), this keeps trailing newlines.
+profile::read() {
+    CONTENT=''
 
-    {
-        read -r id origin || cli::die "Incomplete profile record: $RECORD"
-        [[ "$origin" == created || "$origin" =~ ^[0-9a-f]{64}$ ]] || cli::die "Invalid profile record: $RECORD"
-        [[ "$id" == "${CURRENT%% *}" ]] || return 0
-        ORIGIN="$origin"
-        while read -r key padding hash option || [[ -n "$key" ]]; do
-            [[ "$key" =~ ^(zsh|starship|pyenv|ida)$ && "$padding" =~ ^[012]$ &&
-               "$hash" =~ ^[0-9a-f]{64}$ && -n "$option" ]] || cli::die "Invalid profile record: $RECORD"
-            [[ -z "${seen[$key]:-}" ]] || cli::die "Duplicate entry: $RECORD"
-            seen[$key]=1
-            if [[ "$key" == "$PROFILE_TOOL" ]]; then
-                SAVED_OPTION="$option"
-                SAVED_HASH="$hash"
-                PADDING="$padding"
-            else
-                OTHER_ENTRIES+="$key $padding $hash $option"$'\n'
-            fi
-        done
-    } < "$RECORD"
+    if [[ -f "$1" ]]; then
+        IFS= read -r -d '' CONTENT < "$1" || true
+    fi
 }
 
-profile::match() {
-    local needle=$'\n'"$BLOCK"$'\n' text=$'\n'"$ORIGINAL"$'\n'
-    [[ "$text" == *"$needle"* ]] || return 1
-    BEFORE="${text%%"$needle"*}"
-    AFTER="${text#*"$needle"}"
-    [[ -z "$BEFORE" ]] || BEFORE="${BEFORE:1}"$'\n'
-    [[ -z "$AFTER" ]] || AFTER="${AFTER%$'\n'}"
-    [[ $'\n'"$AFTER"$'\n' != *"$needle"* ]]
-}
+# Split CONTENT around the lines from START to END into BEFORE and AFTER.
+profile::split() {
+    local start="$1" end="$2" text=$'\n'"$CONTENT"$'\n'
 
-profile::inspect() {
-    local path="$1" option="$2" key
-    key="$(printf '%s' "$path" | state::hash)"
-    RECORD="$STATE_DIR/profile-$key"
-    RECORD_STATE="$(state::record "$RECORD")"
-    CURRENT="$(state::live "$path")"
-    ORIGINAL=''
-    PROFILE_STATE=protected
-    SAVED_OPTION=''
-    [[ "$CURRENT" != protected ]] || return 0
-    if [[ "$CURRENT" != absent ]]; then
-        if IFS= read -r -d '' ORIGINAL < "$path"; then return 0; fi
-        [[ "$(printf '%s' "$ORIGINAL" | state::hash)" == "${CURRENT#* }" ]] || return 0
+    [[ "$text" == *$'\n'"$start"$'\n'* ]] || return 1
+
+    BEFORE="${text%%$'\n'"$start"$'\n'*}"$'\n'
+    BEFORE="${BEFORE#$'\n'}"
+
+    AFTER="${text#*$'\n'"$start"$'\n'}"
+
+    if [[ -n "$end" ]]; then
+        AFTER=$'\n'"$AFTER"
+
+        [[ "$AFTER" == *$'\n'"$end"$'\n'* ]] || return 1
+        AFTER="${AFTER#*$'\n'"$end"$'\n'}"
     fi
 
-    profile::read_record
-    if [[ -n "$SAVED_OPTION" ]]; then
-        profile::settings "$SAVED_OPTION"
-        if [[ "$(printf '%s' "$BLOCK" | state::hash)" == "$SAVED_HASH" ]] && profile::match; then
-            PROFILE_STATE=managed
-        else
-            PROFILE_STATE=edited
-        fi
-    else
-        profile::settings "$option"
-        if profile::match || profile::external; then
-            PROFILE_STATE=external
-        else
-            PROFILE_STATE=absent
-        fi
+    AFTER="${AFTER%$'\n'}"
+}
+
+# Find the block by its markers, or by its exact text if an older version added it.
+profile::find() {
+    local option="$1" variant
+
+    if profile::split "# >>> dotfiles $PROFILE_TOOL >>>" "# <<< dotfiles $PROFILE_TOOL <<<"; then
+        return 0
     fi
+
+    for variant in "$option" "$option-venv"; do
+        profile::block "$variant"
+
+        if profile::split "$BLOCK" ''; then
+            return 0
+        fi
+    done
+
+    return 1
 }
 
 profile::scan() {
-    local i
-    state::check
+    local index state
+
     CAN_REMOVE=false
     PROFILE_STATES=()
-    PROFILE_KEYS=()
-    PROFILE_COUNT=0
-    PROFILE_KEPT=0
-    for i in "${!PROFILES[@]}"; do
-        profile::inspect "${PROFILES[i]}" "${OPTIONS[i]}"
-        PROFILE_STATES+=("$PROFILE_STATE")
-        PROFILE_KEYS+=("$CURRENT $RECORD_STATE")
-        case "$PROFILE_STATE" in
-            managed) CAN_REMOVE=true ;;
-            external) PROFILE_KEPT=$((PROFILE_KEPT + 1)) ;;
-            edited|protected) PROFILE_KEPT=$((PROFILE_KEPT + 1)); continue ;;
-            absent) continue ;;
-        esac
-        PROFILE_COUNT=$((PROFILE_COUNT + 1))
+
+    for index in "${!PROFILE_FILES[@]}"; do
+        profile::read "${PROFILE_FILES[index]}"
+        state=absent
+
+        if profile::find "${PROFILE_OPTIONS[index]}"; then
+            state=managed
+            CAN_REMOVE=true
+        elif profile::is_personal; then
+            state=personal
+        fi
+
+        PROFILE_STATES+=("$state")
     done
-    PROFILE_PLAN="$(printf '%s\n' "${PROFILE_KEYS[@]}" "${PROFILE_STATES[@]}" | state::hash)"
 }
 
-profile::details() {
-    local i
-    for i in "${!PROFILES[@]}"; do
-        printf '  %s (%s)\n' "${PROFILES[i]}" "${PROFILE_STATES[i]}"
+profile::enabled() {
+    [[ " ${PROFILE_STATES[*]} " == *' managed '* || " ${PROFILE_STATES[*]} " == *' personal '* ]]
+}
+
+profile::print() {
+    local index state
+
+    for index in "${!PROFILE_FILES[@]}"; do
+        case "${PROFILE_STATES[index]}" in
+            managed) state='set up' ;;
+            personal) state='your own setup' ;;
+            *) state='not set up' ;;
+        esac
+
+        cli::detail "${PROFILE_FILES[index]}: $state"
+    done
+}
+
+profile::check_syntax() {
+    local path="$1" file="$2" shell=bash
+
+    case "${path##*/}" in
+        .zshrc|.zprofile) shell=zsh ;;
+    esac
+
+    if command -v "$shell" >/dev/null 2>&1 && ! "$shell" -n "$file" 2>/dev/null; then
+        rm -f -- "$file"
+        cli::die "$path has a syntax error. To find it: $shell -n $path"
+    fi
+}
+
+# Write through the existing file, which keeps its permissions and any symlink.
+profile::write() {
+    local path="$1" content="$2" temporary
+
+    temporary="$(mktemp)"
+    printf '%s' "$content" > "$temporary"
+
+    profile::check_syntax "$path" "$temporary"
+    mkdir -p -- "${path%/*}"
+
+    if [[ -f "$path" ]]; then
+        cp -p -- "$path" "$path.dotfiles-backup"
+    fi
+
+    cat -- "$temporary" > "$path" || cli::die "Could not write $path."
+    rm -f -- "$temporary"
+}
+
+profile::install() {
+    local index="$1" option="${2:-${PROFILE_OPTIONS[$1]}}"
+    local path="${PROFILE_FILES[index]}" updated
+
+    if [[ "${PROFILE_STATES[index]}" == personal ]]; then
+        cli::detail "$path already does this"
+
+        return
+    fi
+
+    profile::read "$path"
+
+    if ! profile::find "${PROFILE_OPTIONS[index]}"; then
+        BEFORE="$CONTENT"
+        AFTER=''
+
+        if [[ -n "$BEFORE" && "$BEFORE" != *$'\n' ]]; then
+            BEFORE+=$'\n'
+        fi
+
+        if [[ -n "$BEFORE" ]]; then
+            BEFORE+=$'\n'
+        fi
+    fi
+
+    profile::block "$option"
+
+    updated="$BEFORE# >>> dotfiles $PROFILE_TOOL >>>"$'\n'
+    updated+="$BLOCK"$'\n'
+    updated+="# <<< dotfiles $PROFILE_TOOL <<<"$'\n'
+    updated+="$AFTER"
+
+    if [[ "$updated" != "$CONTENT" ]]; then
+        profile::write "$path" "$updated"
+    fi
+
+    cli::success "$path"
+}
+
+profile::remove() {
+    local index path
+
+    for index in "${!PROFILE_FILES[@]}"; do
+        [[ "${PROFILE_STATES[index]}" == managed ]] || continue
+
+        path="${PROFILE_FILES[index]}"
+        profile::read "$path"
+        profile::find "${PROFILE_OPTIONS[index]}"
+
+        # Drop the blank line that separated the block from what came before.
+        if [[ "$BEFORE" == *$'\n\n' ]]; then
+            BEFORE="${BEFORE%$'\n'}"
+        fi
+
+        profile::write "$path" "$BEFORE$AFTER"
+        cli::success "cleaned $path"
+    done
+}
+
+# Add a review line for every file in the given state.
+profile::add_fields() {
+    local label="$1" state="$2" index
+
+    for index in "${!PROFILE_FILES[@]}"; do
+        if [[ "${PROFILE_STATES[index]}" == "$state" ]]; then
+            FIELDS+=("$label" "${PROFILE_FILES[index]}")
+            label=''
+        fi
     done
 }
 
 profile::remove_page() {
-    local i
-    local -a fields=()
-    for i in "${!PROFILES[@]}"; do
-        if [[ "${PROFILE_STATES[i]}" == managed ]]; then fields+=(Undo "${PROFILES[i]}"); fi
-    done
-    menu::review "$REMOVE_TITLE" "${fields[@]}" Keep "$KEEP" Backups "$STATE_DIR"
+    local -a FIELDS=()
+
+    profile::add_fields Edit managed
+    menu::confirm "$REMOVE_TITLE" "${FIELDS[@]}"
 }
 
-profile::lock() {
-    local reviewed="$PROFILE_PLAN"
-    change::begin
-    profile::scan
-    [[ "$reviewed" == "$PROFILE_PLAN" ]] || cli::die 'Shell settings changed after review.'
-}
+profile::finish() {
+    local login_shell
 
-profile::validate() {
-    case "${1##*/}" in
-        .zshrc|.zprofile)
-            if command -v zsh >/dev/null 2>&1; then zsh -fn "$2"; fi
-        ;;
-        *) bash -n -- "$2" ;;
-    esac
-}
+    login_shell="$(getent passwd "$(id -un)" | cut -d: -f7)"
 
-profile::apply() {
-    local index="$1" path="${PROFILES[$1]}" option="${2:-${OPTIONS[$1]}}"
-    local updated entry='' receipt='' hash id
-    profile::inspect "$path" "$option"
-    [[ "$CURRENT $RECORD_STATE" == "${PROFILE_KEYS[index]}" && "$PROFILE_STATE" == "${PROFILE_STATES[index]}" ]] ||
-        cli::die "Shell settings changed: $path"
-
-    if [[ "$OPERATION" == remove ]]; then
-        [[ "$PROFILE_STATE" == managed ]] || return 0
-        if (( PADDING > 0 )) && [[ "$BEFORE" == *$'\n\n' ]]; then
-            BEFORE="${BEFORE%$'\n'}"
-            if (( PADDING == 2 )) && [[ -z "$AFTER" ]]; then BEFORE="${BEFORE%$'\n'}"; fi
-        fi
-        updated="$BEFORE$AFTER"
-        # Removing the first of two adjacent blocks can leave its successor's separator.
-        if [[ -z "$OTHER_ENTRIES" && "$updated" == *$'\n' ]]; then
-            if [[ "$ORIGIN" == created && "$updated" == $'\n' ]] ||
-               [[ "$(printf '%s' "${updated%$'\n'}" | state::hash)" == "$ORIGIN" ]]; then
-                updated="${updated%$'\n'}"
-            fi
-        fi
+    if [[ "$login_shell" == */zsh ]]; then
+        cli::detail 'Restart your shell.'
     else
-        case "$PROFILE_STATE" in
-            external) cli::detail "Keeping existing settings: $path"; return 0 ;;
-            protected|edited) cli::die "Protected or edited startup file: $path" ;;
-            managed)
-                [[ "$option" != "$SAVED_OPTION" ]] || return 0
-                profile::settings "$option"
-                updated="$BEFORE$BLOCK"$'\n'"$AFTER"
-            ;;
-            absent)
-                PADDING=0
-                updated="$ORIGINAL"
-                if [[ -n "$updated" ]]; then
-                    PADDING=1
-                    if [[ "$updated" != *$'\n' ]]; then updated+=$'\n'; PADDING=2; fi
-                    updated+=$'\n'
-                fi
-                updated+="$BLOCK"$'\n'
-            ;;
-        esac
-        hash="$(printf '%s' "$BLOCK" | state::hash)"
-        entry="$PROFILE_TOOL $PADDING $hash $option"
+        cli::detail "To make Zsh your login shell: chsh -s $(command -v zsh)"
     fi
-
-    change::stage "$path"
-    if [[ -n "$updated" || "$ORIGIN" != created || -n "$OTHER_ENTRIES" ]]; then
-        printf '%s' "$updated" > "$STAGE/new"
-        if [[ "$CURRENT" != absent ]]; then chmod --reference="$path" "$STAGE/new"; fi
-        profile::validate "$path" "$STAGE/new" || cli::die "Invalid syntax in $path. No settings changed."
-        id="$(state::id "$STAGE/new")"
-        if [[ -n "$entry$OTHER_ENTRIES" ]]; then
-            receipt="$id $ORIGIN"$'\n'"$OTHER_ENTRIES$entry"
-            receipt="${receipt%$'\n'}"
-        fi
-    fi
-    change::publish "$path" "$CURRENT"
-    if [[ -n "$receipt" || "$RECORD_STATE" != absent ]]; then change::record "$RECORD" "$RECORD_STATE" "$receipt"; fi
-}
-
-profile::run() {
-    local title="$1" page="$2" step="$3" action="$4"
-    shift 4
-    local mode=menu arg
-
-    if [[ $# == 1 && "$1" == --status ]]; then
-        profile::scan
-        profile::status
-        profile::details
-        exit 0
-    fi
-    for arg in "$@"; do
-        case "$arg" in
-            --remove) OPERATION=remove ;;
-            --yes) mode=yes ;;
-            --path) [[ "$PROFILE_TOOL" == ida ]] || cli::die "Unknown option: $arg"; ADD_PATH=true ;;
-            --all-shells) [[ "$PROFILE_TOOL" == pyenv ]] || cli::die "Unknown option: $arg"; CONFIGURE_ALL_SHELLS=true ;;
-            *) cli::die "Unknown option: $arg" ;;
-        esac
-    done
-    if [[ "$OPERATION" == remove && ( "${ADD_PATH:-}" == true || "${CONFIGURE_ALL_SHELLS:-}" == true ) ]]; then
-        cli::die 'Do not combine --remove with install options.'
-    fi
-    if (( $# )) && [[ "$mode" != yes ]]; then mode=review; fi
-
-    profile::scan
-    if [[ "$OPERATION" == remove && "$CAN_REMOVE" == false ]]; then
-        cli::summary 'No managed shell settings to remove'
-        exit 0
-    fi
-    menu::wizard "$mode" "$title" "$action" "$page" "$step" "$REMOVE_TITLE" profile::remove_page 0
-    if [[ "$OPERATION" == remove ]]; then
-        profile::remove
-        exit 0
-    fi
-}
-
-profile::usage() {
-    local description="$1"
-    shift
-    cli::usage "./scripts/${0##*/} [options]" "$description" "$@" \
-        '    --status' 'check installation and startup files' \
-        '    --remove' "$REMOVE_TITLE" \
-        '    --yes' 'apply without confirmation'
-    cli::detail "Removal keeps: $KEEP."
-    exit 0
-}
-
-profile::remove() {
-    local i
-    profile::lock
-    for i in "${!PROFILES[@]}"; do profile::apply "$i"; done
-    change::commit
-    cli::summary 'Removed shell settings'
 }

@@ -2,36 +2,26 @@
 set -euo pipefail
 
 source "$(CDPATH= cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)/../lib/setup.sh"
-
-CONFIGURE_ALL_SHELLS=false
+source "$LIB_DIR/profiles.sh"
 
 PROFILE_TOOL=pyenv
-REMOVE_TITLE='Remove pyenv initialization'
-KEEP='pyenv, Python versions, environments and packages'
+REMOVE_TITLE='Remove pyenv from your shell'
+MODE=menu
+ALL_SHELLS=false
+BASH_LOGIN_FILE=''
 
-source "$LIB_DIR/profiles.sh"
-source "$LIB_DIR/tool_menu.sh"
-if [[ "${1:-}" == --help || "${1:-}" == -h ]]; then
-    profile::usage 'Install or update pyenv and initialize the login shell.' \
-        '    --all-shells' 'initialize both Bash and Zsh'
-fi
-common::user_setup "$@"
-TARGET_USER="$(id -un)"
-PYENV_DIR="$HOME/.pyenv"
-PYENV_BIN="$PYENV_DIR/bin/pyenv"
-TARGET_SHELL="$(getent passwd "$TARGET_USER" | cut -d: -f7)"
-SHELL_NAME="${TARGET_SHELL##*/}"
+# https://github.com/pyenv/pyenv/wiki#suggested-build-environment
+PACKAGES=(
+    make build-essential libssl-dev zlib1g-dev libbz2-dev libreadline-dev
+    libsqlite3-dev curl git libncurses-dev xz-utils tk-dev
+    libxml2-dev libxmlsec1-dev libffi-dev liblzma-dev libzstd-dev
+    pkg-config libgdbm-dev libgdbm-compat-dev uuid-dev
+)
 
-profile::settings() {
-    local kind="$1" shell_name="${1%%-*}"
-    [[ "$kind" =~ ^(bash|zsh)(-login|-venv)?$ ]] || cli::die 'Invalid pyenv record.'
-    local root_line='export PYENV_ROOT="$HOME/.pyenv"'
-    local path_line='[ -d "$PYENV_ROOT/bin" ] && export PATH="$PYENV_ROOT/bin:$PATH"'
-    local shell_init="eval \"\$(pyenv init - $shell_name)\""
-    local login_init='eval "$(pyenv init --path)"'
-    local virtualenv_init='eval "$(pyenv virtualenv-init -)"'
-
-    local bash_login_init='if [ -n "${BASH_VERSION:-}" ] && [ "${-#*i}" != "$-" ]; then
+# Options are a shell name, plus "-login" for login files or "-venv" for pyenv-virtualenv.
+profile::block() {
+    local option="$1" shell="${1%%-*}"
+    local bash_login='if [ -n "${BASH_VERSION:-}" ] && [ "${-#*i}" != "$-" ]; then
     if ! declare -F pyenv >/dev/null; then
         eval "$(pyenv init - bash)"
     fi
@@ -39,135 +29,221 @@ else
     eval "$(pyenv init --path)"
 fi'
 
-    printf -v BLOCK '%s\n%s\n\n' "$root_line" "$path_line"
-    case "$kind" in
-        bash-login) BLOCK+="$bash_login_init" ;;
-        zsh-login) BLOCK+="$login_init" ;;
-        *-venv) BLOCK+="$shell_init"$'\n'"$virtualenv_init" ;;
-        *) BLOCK+="$shell_init" ;;
+    BLOCK='export PYENV_ROOT="$HOME/.pyenv"'$'\n'
+    BLOCK+='[ -d "$PYENV_ROOT/bin" ] && export PATH="$PYENV_ROOT/bin:$PATH"'$'\n\n'
+
+    case "$option" in
+        bash-login*) BLOCK+="$bash_login" ;;
+        zsh-login*) BLOCK+='eval "$(pyenv init --path)"' ;;
+
+        *-venv)
+            BLOCK+="eval \"\$(pyenv init - $shell)\""$'\n'
+            BLOCK+='eval "$(pyenv virtualenv-init -)"'
+        ;;
+
+        *) BLOCK+="eval \"\$(pyenv init - $shell)\"" ;;
     esac
 }
 
-profile::external() {
-    grep -Eq '^[[:blank:]]*eval[[:blank:]].*pyenv (init|virtualenv-init)' <<< "$ORIGINAL"
+profile::is_personal() {
+    grep -Eq '^[[:blank:]]*eval[[:blank:]].*pyenv (init|virtualenv-init)' <<< "$CONTENT"
 }
 
-profile::status() {
-    local summary='Not installed'
-    if [[ -x "$PYENV_BIN" ]] || type -P pyenv >/dev/null; then summary='Installed'; fi
-    if (( PROFILE_COUNT )); then
-        if [[ "$summary" == Installed ]]; then summary='Shell enabled'; else summary='Shell setup, pyenv missing'; fi
-    fi
-    if (( PROFILE_KEPT )); then summary+=", $PROFILE_KEPT protected"; fi
-    printf '%s\n' "$summary"
+pyenv::usage() {
+    cli::usage './scripts/install_pyenv.sh [options]' 'Install or update pyenv.' \
+        '--all-shells' 'set up Bash and Zsh even if you only use one' \
+        '--remove' 'remove pyenv from your shell files' \
+        '--yes' 'do not ask' \
+        '--status' 'check the current setup'
 }
 
-profile::add "$HOME/.bashrc" bash
-profile::add "$ZSHRC" zsh
-profile::add "${ZSH_DIR%/}/.zprofile" zsh-login
-BASH_LOGIN=''
-for file in "$HOME"/.{bash_profile,bash_login,profile}; do
-    if [[ -f "$file" || -L "$file" || "$file" == "$HOME/.profile" ]]; then
-        if [[ -z "$BASH_LOGIN" ]]; then BASH_LOGIN="$file"; fi
-        profile::add "$file" bash-login
-    fi
-done
-profile::run pyenv tools::pyenv 1 'Install or update pyenv' "$@"
-[[ ! -L "$PYENV_DIR" ]] || cli::die 'Refusing to update a linked pyenv installation.'
-profile::lock
+pyenv::find_profiles() {
+    local file
 
-cli::start 'pyenv'
-cli::field 'Root' "$PYENV_DIR"
+    profile::add "$HOME/.bashrc" bash
+    profile::add "$ZSHRC" zsh
+    profile::add "${ZSH_DIR%/}/.zprofile" zsh-login
 
-if [[ -e "$PYENV_DIR" ]]; then
-    cli::field 'Action' Update
-else
-    cli::field 'Action' Install
-fi
+    # Bash reads only the first login file that exists.
+    for file in "$HOME/.bash_profile" "$HOME/.bash_login" "$HOME/.profile"; do
+        if [[ -f "$file" || "$file" == "$HOME/.profile" ]]; then
+            BASH_LOGIN_FILE="${BASH_LOGIN_FILE:-$file}"
+            profile::add "$file" bash-login
+        fi
+    done
+}
 
-if [[ "$CONFIGURE_ALL_SHELLS" == true ]]; then
-    cli::field 'Shells' 'Bash and Zsh'
-else
-    cli::field 'Login shell' "${TARGET_SHELL:-unknown}"
-fi
-
-DEPS=(
-    make build-essential libssl-dev zlib1g-dev libbz2-dev libreadline-dev
-    libsqlite3-dev curl git libncurses-dev xz-utils tk-dev
-    libxml2-dev libxmlsec1-dev libffi-dev liblzma-dev libzstd-dev
-    pkg-config libgdbm-dev libgdbm-compat-dev uuid-dev
-)
-
-cli::step 'Checking build dependencies'
-TO_INSTALL=()
-
-for pkg in "${DEPS[@]}"; do
-    [[ "$(dpkg-query -W -f='${db:Status-Status}' "$pkg" 2>/dev/null)" == installed ]] || TO_INSTALL+=("$pkg")
-done
-
-if (( ${#TO_INSTALL[@]} )); then
-    cli::step "Installing packages: ${TO_INSTALL[*]}"
-
-    common::run_privileged apt-get update
-    common::run_privileged env DEBIAN_FRONTEND=noninteractive apt-get install -y "${TO_INSTALL[@]}"
-
-    cli::success 'Install build dependencies' "${#TO_INSTALL[@]} installed"
-else
-    cli::success 'Build dependencies' 'Already installed'
-fi
-
-if [[ -e "$PYENV_DIR" ]]; then
-    FOREIGN_OWNER="$(find "$PYENV_DIR" ! -user "$TARGET_USER" -print -quit 2>/dev/null || true)"
-
-    if [[ -n "$FOREIGN_OWNER" ]]; then
-        TARGET_GROUP="$(id -gn "$TARGET_USER")"
-        cli::error "${PYENV_DIR} contains files not owned by ${TARGET_USER}."
-        cli::detail "Review them, then repair ownership once with:" >&2
-        cli::detail "sudo chown -R '${TARGET_USER}:${TARGET_GROUP}' -- '${PYENV_DIR}'" >&2
-
-        exit 1
+pyenv::status() {
+    if [[ ! -x "$PYENV_DIR/bin/pyenv" ]] && ! type -P pyenv >/dev/null; then
+        printf 'Not installed\n'
+    elif profile::enabled; then
+        printf 'Installed\n'
+    else
+        printf 'Installed, not in your shell\n'
     fi
 
-    [[ -x "$PYENV_BIN" ]] ||
-        cli::die "$PYENV_DIR exists without an executable pyenv. Review its installed versions before moving it aside."
+    profile::print
+}
 
-    cli::step 'Updating pyenv'
+# A startup file means the shell is in use, even if it is not the login shell.
+pyenv::uses_shell() {
+    case "$1" in
+        "$LOGIN_SHELL") return 0 ;;
+        bash) [[ "$ALL_SHELLS" == true || -f "$HOME/.bashrc" ]] ;;
+        zsh) [[ "$ALL_SHELLS" == true || -f "$ZSHRC" ]] ;;
+    esac
+}
 
+# Set SHELL_FILES to the indexes of the startup files to edit.
+pyenv::find_shell_files() {
+    local index option
+
+    SHELL_FILES=()
+
+    for index in "${!PROFILE_FILES[@]}"; do
+        option="${PROFILE_OPTIONS[index]}"
+        pyenv::uses_shell "${option%%-*}" || continue
+
+        if [[ "$option" == bash-login && "${PROFILE_FILES[index]}" != "$BASH_LOGIN_FILE" ]]; then
+            continue
+        fi
+
+        SHELL_FILES+=("$index")
+    done
+}
+
+pyenv::page() {
+    local index label=Edit
+    local -a fields=(Folder "$PYENV_DIR")
+
+    pyenv::find_shell_files
+    packages::find_missing "${PACKAGES[@]}"
+
+    if (( ${#MISSING[@]} )); then
+        fields+=(Packages "${#MISSING[@]} to install")
+    fi
+
+    for index in "${SHELL_FILES[@]}"; do
+        fields+=("$label" "${PROFILE_FILES[index]}")
+        label=''
+    done
+
+    menu::confirm pyenv "${fields[@]}"
+}
+
+pyenv::download() {
+    curl -qfsSL --proto '=https' --proto-redir '=https' https://pyenv.run | PYENV_ROOT="$PYENV_DIR" bash
+}
+
+pyenv::update() {
     if [[ -x "$PYENV_DIR/plugins/pyenv-update/bin/pyenv-update" ]]; then
-        env PYENV_ROOT="$PYENV_DIR" "$PYENV_BIN" update
+        PYENV_ROOT="$PYENV_DIR" "$PYENV_DIR/bin/pyenv" update
     else
         git -C "$PYENV_DIR" pull --ff-only
     fi
-else
-    cli::step 'Installing pyenv from https://pyenv.run'
+}
 
-    env PYENV_ROOT="$PYENV_DIR" \
-        bash -o pipefail -c 'curl -qfsSL --proto "=https" --proto-redir "=https" https://pyenv.run | bash'
-fi
+pyenv::install() {
+    local foreign
 
-[[ -x "$PYENV_BIN" ]] || cli::die "pyenv installation verification failed: $PYENV_BIN is not executable."
+    packages::require "${PACKAGES[@]}"
 
-PYENV_VERSION="$("$PYENV_BIN" --version)"
-cli::success 'Check pyenv version' "$PYENV_VERSION"
+    if [[ ! -e "$PYENV_DIR" ]]; then
+        cli::run pyenv pyenv::download || exit 1
 
-cli::section 'Shell integration'
-
-for i in "${!PROFILES[@]}"; do
-    kind="${OPTIONS[i]}"
-    if [[ "$CONFIGURE_ALL_SHELLS" == false && "${kind%%-*}" != "$SHELL_NAME" ]]; then continue; fi
-    if [[ "$kind" == bash-login && "${PROFILES[i]}" != "$BASH_LOGIN" ]]; then continue; fi
-    if [[ "$kind" != *-login && -x "$PYENV_DIR/plugins/pyenv-virtualenv/bin/pyenv-virtualenv" ]]; then
-        kind+=-venv
+        return
     fi
-    profile::apply "$i" "$kind"
-done
-change::commit
 
-if [[ "$CONFIGURE_ALL_SHELLS" == false && "$SHELL_NAME" != bash && "$SHELL_NAME" != zsh ]]; then
-    cli::warn "No startup files changed. The login shell is ${SHELL_NAME:-unknown}."
-    cli::detail "Configure it with: ${PYENV_BIN} init --install" >&2
-    cli::summary 'pyenv installed without shell integration'
-else
-    cli::summary "pyenv configured for $TARGET_USER"
-    cli::detail 'Restart with: exec "$SHELL"'
-fi
+    [[ -x "$PYENV_DIR/bin/pyenv" ]] || cli::die "$PYENV_DIR is not a pyenv install. Move it away first."
+
+    foreign="$(find "$PYENV_DIR" ! -user "$(id -un)" -print -quit 2>/dev/null || true)"
+
+    if [[ -n "$foreign" ]]; then
+        cli::die "Some files in $PYENV_DIR are not yours. Run: sudo chown -R $(id -un): '$PYENV_DIR'"
+    fi
+
+    cli::run 'pyenv update' pyenv::update || exit 1
+}
+
+pyenv::set_up_shells() {
+    local index option
+
+    pyenv::find_shell_files
+
+    for index in "${SHELL_FILES[@]}"; do
+        option="${PROFILE_OPTIONS[index]}"
+
+        if [[ "$option" != *-login && -x "$PYENV_DIR/plugins/pyenv-virtualenv/bin/pyenv-virtualenv" ]]; then
+            option+=-venv
+        fi
+
+        profile::install "$index" "$option"
+    done
+}
+
+main() {
+    if [[ "${1:-}" == --help || "${1:-}" == -h ]]; then
+        pyenv::usage
+
+        return
+    fi
+
+    common::user_setup "$@"
+
+    PYENV_DIR="$HOME/.pyenv"
+    LOGIN_SHELL="$(getent passwd "$(id -un)" | cut -d: -f7)"
+    LOGIN_SHELL="${LOGIN_SHELL##*/}"
+
+    pyenv::find_profiles
+    profile::scan
+
+    if (( $# )); then
+        MODE=review
+    fi
+
+    while (( $# )); do
+        case "$1" in
+            --status)
+                pyenv::status
+
+                return
+            ;;
+
+            --all-shells) ALL_SHELLS=true ;;
+            --remove) OPERATION=remove ;;
+            --yes) MODE=yes ;;
+            *) cli::die "Unknown option: $1" ;;
+        esac
+
+        shift
+    done
+
+    if [[ "$OPERATION" == remove && "$CAN_REMOVE" == false ]]; then
+        printf 'Nothing to remove.\n'
+
+        return
+    fi
+
+    menu::wizard "$MODE" pyenv \
+        Update pyenv::page 0 \
+        "$REMOVE_TITLE" profile::remove_page 0
+
+    cli::start pyenv
+
+    if [[ "$OPERATION" == remove ]]; then
+        profile::remove
+
+        return
+    fi
+
+    pyenv::install
+    pyenv::set_up_shells
+
+    if [[ "$LOGIN_SHELL" == bash || "$LOGIN_SHELL" == zsh ]]; then
+        cli::detail 'Restart your shell.'
+    else
+        cli::warn "For $LOGIN_SHELL, run: $PYENV_DIR/bin/pyenv init"
+    fi
+}
+
+main "$@"

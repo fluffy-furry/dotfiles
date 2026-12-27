@@ -1,140 +1,119 @@
 #!/usr/bin/env bash
 
-fonts::checklist() {
-    local id key i detail kept title="Fonts ($SCOPE)"
-    local -a visible=() labels=() MENU_DETAILS=()
+# Keep the scopes that apply: any for installing, or the ones with fonts for removing.
+fonts::find_scopes() {
+    local scope
+
+    MENU_SCOPES=()
+
+    for scope in "${FONT_SCOPES[@]}"; do
+        if [[ "$OPERATION" == install ]] || fonts::any_installed "$scope"; then
+            MENU_SCOPES+=("$scope")
+        fi
+    done
+
+    if [[ " ${MENU_SCOPES[*]} " != *" $SCOPE "* ]]; then
+        fonts::use_scope "${MENU_SCOPES[0]}"
+    fi
+}
+
+fonts::switch_scope() {
+    if [[ "$SCOPE" == user ]]; then
+        fonts::use_scope system
+    else
+        fonts::use_scope user
+    fi
+
+    # The remove list differs between scopes, so old checkmarks would point at other rows.
+    if [[ "$OPERATION" == remove ]]; then
+        MENU_CHECKED=()
+        MENU_INDEX=0
+    fi
+}
+
+fonts::draw_list() {
+    local id count
+    local title="${OPERATION^} fonts" MENU_NOTE="$INSTALL_ROOT" MENU_SWITCH=''
+    local -a labels=() MENU_DETAILS=()
+
+    LISTED_FONTS=()
+
+    if (( ${#MENU_SCOPES[@]} > 1 )); then
+        MENU_SWITCH='all users'
+
+        if [[ "$SCOPE" == system ]]; then
+            MENU_SWITCH='only me'
+        fi
+    fi
 
     for id in "${FONT_IDS[@]}"; do
-        key="$SCOPE:$id"
-        kept="${FONT_KEPT[$key]}"
-        if [[ "$id" == apple-emoji ]]; then
-            kept=$((kept + ${FONT_KEPT[$SCOPE:config]}))
+        count="${FONT_COUNTS[$SCOPE:$id]}"
+
+        if [[ "$OPERATION" == remove ]] && (( count == 0 )); then
+            continue
         fi
 
-        if [[ "$OPERATION" == remove ]]; then
-            fonts::removable "$SCOPE" "$id" || continue
-            title="Remove fonts ($SCOPE)"
-            detail="${FONT_OWNED[$key]} removable"
-            if [[ "$id" == apple-emoji && "$EMOJI_CONFIG" == true && "${FONT_OWNED[$SCOPE:config]}" == 1 ]]; then
-                if [[ "${FONT_OWNED[$key]}" == 0 ]]; then
-                    detail='Config only'
-                else
-                    detail+=' + config'
-                fi
-            fi
-        else
-            detail="${FONT_COUNTS[$key]}/${FONT_STYLES[$id]} styles"
-            if (( ! kept )); then
-                case "${FONT_GLOB[$id]}" in
-                    *.otf) detail+='   OTF' ;;
-                    *.ttf) detail+='   TTF' ;;
-                esac
-            fi
-        fi
-        if (( kept )); then detail+="   $kept protected"; fi
-
+        LISTED_FONTS+=("$id")
         labels+=("${FONT_LABEL[$id]}")
-        visible+=("$id")
-        MENU_DETAILS+=("$detail")
+
+        if (( count >= ${FONT_STYLES[$id]} )); then
+            MENU_DETAILS+=(installed)
+        elif (( count > 0 )); then
+            MENU_DETAILS+=("$count of ${FONT_STYLES[$id]}")
+        else
+            MENU_DETAILS+=('')
+        fi
     done
 
     menu::page multi "$title" "$MENU_INDEX" "${labels[@]}"
+}
+
+fonts::list_page() {
+    local index
+
+    fonts::find_scopes
+    fonts::draw_list
+
+    while [[ "$MENU_ACTION" == switch ]]; do
+        fonts::switch_scope
+        fonts::draw_list
+    done
 
     SELECTED_FONTS=()
-    SELECTED_FONT_SET=()
-    for i in "${!visible[@]}"; do
-        if [[ "${MENU_CHECKED[i]:-0}" == 1 ]]; then
-            fonts::select "${visible[i]}"
+
+    for index in "${!LISTED_FONTS[@]}"; do
+        if [[ "${MENU_CHECKED[index]:-0}" == 1 ]]; then
+            SELECTED_FONTS+=("${LISTED_FONTS[index]}")
         fi
     done
 }
 
-fonts::review() {
-    local id key title=Fonts label='Current user'
+fonts::confirm_page() {
+    local id label=Fonts
     local -a fields=()
 
-    [[ "$SCOPE" != system ]] || label='All users (sudo)'
-    fields+=(Scope "$label")
     for id in "${SELECTED_FONTS[@]}"; do
-        key="$SCOPE:$id"
-        if [[ "$OPERATION" == remove ]]; then
-            title='Remove fonts'
-            case "${FONT_OWNED[$key]}" in
-                0) fields+=(Family "${FONT_LABEL[$id]} (preference only)") ;;
-                1) fields+=(Move "${FONT_LABEL[$id]} (1 style)") ;;
-                *) fields+=(Move "${FONT_LABEL[$id]} (${FONT_OWNED[$key]} styles)") ;;
-            esac
-        else
-            fields+=(Family "${FONT_LABEL[$id]} (${FONT_COUNTS[$key]}/${FONT_STYLES[$id]} present)")
-        fi
+        fields+=("$label" "${FONT_LABEL[$id]}")
+        label=''
     done
-    fields+=(Directory "$INSTALL_ROOT")
-
-    if [[ -n "${SELECTED_FONT_SET[apple-emoji]:-}" ]]; then
-        if [[ "$EMOJI_CONFIG" == false ]]; then
-            fields+=(Fontconfig 'Leave unchanged')
-        elif [[ "$OPERATION" == install ]]; then
-            fields+=(Fontconfig 'Prefer Apple Color Emoji' File "$FONTCONFIG_ROOT/$APPLE_CONFIG_NAME")
-        elif [[ "${FONT_OWNED[$SCOPE:config]}" == 1 ]]; then
-            fields+=(Move "$FONTCONFIG_ROOT/$APPLE_CONFIG_NAME")
-        else
-            fields+=(Fontconfig 'Leave unchanged')
-        fi
-    fi
 
     if [[ "$OPERATION" == remove ]]; then
-        fields+=(Recovery 'Keep originals in a recovery folder' Keep 'Existing, changed or linked files')
+        fields+=(From "$INSTALL_ROOT")
+    else
+        fields+=(To "$INSTALL_ROOT")
+
+        if fonts::selected apple-emoji && [[ "$SET_DEFAULT_EMOJI" == true ]]; then
+            fields+=(Emoji 'Apple as default')
+        fi
     fi
 
-    fonts::plan
-    menu::review "$title" "${fields[@]}"
+    menu::confirm "${OPERATION^} fonts" "${fields[@]}"
 }
 
 fonts::page() {
-    local step="$1" scope title='Install fonts for' checklist=0
-    local -a scopes=()
-
-    EMOJI_CONFIG="${EMOJI_PREFERENCE:-true}"
-    for scope in "${FONT_SCOPES[@]}"; do
-        if [[ "$OPERATION" == remove ]]; then
-            [[ "${REMOVABLE[$scope]}" == true ]] || continue
-            title='Remove fonts for'
-        fi
-        scopes+=("$scope")
-    done
-
-    # Pick the scope first so both the counts and the checkboxes reflect it.
-    if (( ${#scopes[@]} > 1 )); then
-        if (( step == 0 )); then
-            menu::page select "$title" "$MENU_INDEX" 'My account' 'All users (sudo)'
-            if [[ "$SCOPE" != "${scopes[MENU_INDEX]}" ]]; then
-                MENU_CHECKED=()
-                MENU_FOCUS=()
-            fi
-            fonts::destinations "${scopes[MENU_INDEX]}"
-            return
-        fi
-        checklist=1
+    if (( $1 == 0 )); then
+        fonts::list_page
     else
-        fonts::destinations "${scopes[0]}"
+        fonts::confirm_page
     fi
-
-    if (( step == checklist )); then
-        fonts::checklist
-        return
-    fi
-
-    if [[ -z "${SELECTED_FONT_SET[apple-emoji]:-}" ]]; then
-        EMOJI_CONFIG=false
-        MENU_FOCUS[checklist+1]=0
-    elif [[ "$MODE" == menu && "$OPERATION" == install && -z "$EMOJI_PREFERENCE" ]]; then
-        if (( step == checklist + 1 )); then
-            menu::page select 'Emoji preference' "$MENU_INDEX" 'Leave fontconfig alone' 'Prefer Apple Color Emoji'
-            return
-        fi
-        EMOJI_CONFIG=false
-        if (( MENU_FOCUS[checklist+1] == 1 )); then EMOJI_CONFIG=true; fi
-    fi
-
-    fonts::review
 }

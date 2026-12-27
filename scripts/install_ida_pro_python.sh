@@ -3,307 +3,406 @@ set -euo pipefail
 
 source "$(CDPATH= cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)/../lib/setup.sh"
 
-source "$LIB_DIR/ida_status.sh"
+MODE=menu
+REQUESTED=''
+IDA_DIR=''
+REBUILD=false
+VERBOSE=false
 
 ida::usage() {
     cli::usage './scripts/install_ida_pro_python.sh [options] [version]' \
-        'Build and register Python for IDA Pro (default: latest stable Python 3 in pyenv).' \
-        '-v, --verbose' 'show Python build output' \
-        '    --rebuild' 'back up and rebuild a managed IDA version' \
-        '    --ida-dir DIR' 'use an explicit IDA installation directory' \
-        '    --status' 'list dedicated IDA builds' \
-        '    --remove' 'move one managed build out of pyenv versions' \
-        '    --switched' 'confirm IDA no longer uses this version' \
-        '    --yes' 'apply without confirmation'
+        'Build Python with pyenv and point IDA Pro at it. The default is the latest Python 3.' \
+        '--ida-dir DIR' 'use this IDA folder' \
+        '--rebuild' 'build again and keep the old build' \
+        '-v, --verbose' 'show the build output' \
+        '--remove' 'remove a build' \
+        '--yes' 'do not ask' \
+        '--status' 'list builds'
 }
 
-find_ida_switch() {
-    local directory="$1" allow_nested="${2:-false}" path
-    local -a switches=()
+# Print the idapyswitch inside an IDA folder.
+ida::find_switch() {
+    local directory="$1" depth="$2" path
+    local -a found=()
 
     for path in "$directory/idapyswitch" "$directory/bin/idapyswitch"; do
-        if test -f "$path" && test -x "$path"; then
+        if [[ -f "$path" && -x "$path" ]]; then
             printf '%s\n' "$path"
 
             return
         fi
     done
 
-    [[ "$allow_nested" == true ]] || return 1
-
-    mapfile -d '' -t switches < <(
-        find -H "$directory" -maxdepth 6 -xtype f \
-            -name idapyswitch -executable -print0 2>/dev/null
+    mapfile -d '' -t found < <(
+        find -H "$directory" -maxdepth "$depth" -xtype f -name idapyswitch -executable -print0 2>/dev/null
     )
 
-    (( ${#switches[@]} == 1 )) || return 1
-    printf '%s\n' "${switches[0]}"
+    (( ${#found[@]} == 1 )) || return 1
+    printf '%s\n' "${found[0]}"
 }
 
-select_ida_installation() {
-    local directory switch version mtime
-    local best_version="" newest_mtime=0
+# Pick the highest version number, or the newest folder when none has a number.
+ida::find_newest() {
+    local directory switch key best=''
 
     for directory in "$@"; do
         [[ -d "$directory" ]] || continue
+        switch="$(ida::find_switch "$directory" 1)" || continue
 
         if [[ "${directory##*/}" =~ [0-9]+(\.[0-9]+)+ ]]; then
-            version="${BASH_REMATCH[0]}"
-            [[ "$version" != "$best_version" &&
-                "$(printf '%s\n' "$version" "$best_version" | LC_ALL=C sort -V | tail -n1)" == "$version" ]] || continue
+            key="1.${BASH_REMATCH[0]}"
         else
-            [[ -z "$best_version" ]] || continue
-            version=""
-            mtime="$(stat -Lc %Y -- "$directory")" || continue
-            [[ -z "$IDA_SWITCH" ]] || (( mtime > newest_mtime )) || continue
+            key="0.$(stat -Lc %Y -- "$directory")"
         fi
 
-        switch="$(find_ida_switch "$directory")" || continue
-        IDA_APP="$directory"
-        IDA_SWITCH="$switch"
-        best_version="$version"
-        [[ -n "$version" ]] || newest_mtime="$mtime"
+        if [[ "$key" != "$best" && "$(printf '%s\n' "$key" "$best" | sort -V | tail -n 1)" == "$key" ]]; then
+            best="$key"
+            IDA_SWITCH="$switch"
+        fi
     done
 }
 
-ida::select_app() {
-    local -a direct_candidates nested_candidates
-    IDA_APP=''
+ida::find_app() {
+    local -a candidates=()
+
     IDA_SWITCH=''
-    if [[ -n "$app_override" ]]; then
-        IDA_APP="$(realpath -e -- "$app_override")" ||
-            cli::die "IDA directory does not exist: $app_override"
 
-        [[ -d "$IDA_APP" ]] || cli::die "Expected an IDA installation directory: $IDA_APP"
+    if [[ -n "$IDA_DIR" ]]; then
+        # Neither the menu nor a quoted option expands a leading tilde.
+        IDA_DIR="${IDA_DIR/#\~\//$HOME/}"
+        [[ -d "$IDA_DIR" ]] || cli::die "No such folder: $IDA_DIR"
 
-        IDA_SWITCH="$(find_ida_switch "$IDA_APP" true)" ||
-            cli::die "Expected one executable idapyswitch in $IDA_APP. Pass the installation directory itself."
-    else
-        cli::step 'Searching for IDA installations'
+        IDA_SWITCH="$(ida::find_switch "$(realpath -e -- "$IDA_DIR")" 6)" ||
+            cli::die "No idapyswitch in $IDA_DIR."
 
-        shopt -s nocaseglob nullglob
-        direct_candidates=(
-            /opt/*ida*
-            /usr/local/*ida*
-            "$HOME"/.local/*ida*
-            "$HOME"/*ida*
-        )
-        shopt -u nocaseglob nullglob
-
-        mapfile -d '' -t nested_candidates < <(
-            find /opt /usr/local "$HOME" -maxdepth 4 -type d \
-                -iname '*ida*' -print0 2>/dev/null | LC_ALL=C sort -z || true
-        )
-
-        select_ida_installation "${direct_candidates[@]}" "${nested_candidates[@]}"
-
-        [[ -n "$IDA_SWITCH" ]] || cli::die 'No executable idapyswitch found under /opt, /usr/local, or home. Use --ida-dir.'
+        return
     fi
-    [[ "$IDA_SWITCH" != *[[:cntrl:]]* ]] || cli::die 'Invalid IDA path.'
-    SWITCH_ID="$(stat -Lc '%d:%i:%s:%y' -- "$IDA_SWITCH")"
+
+    mapfile -d '' -t candidates < <(
+        find /opt /usr/local "$HOME" "$HOME/.local" -maxdepth 4 -type d -iname '*ida*' -print0 2>/dev/null
+    )
+
+    ida::find_newest "${candidates[@]}"
 }
 
-ida::resolve() {
-    local selector="${requested:-3}"
+ida::library() {
+    local prefix="$1" version="$2" short library
+
+    short="${version%.*}"
+
+    for library in "$prefix/lib/libpython$short.so" "$prefix/lib/libpython$short.so.1.0"; do
+        if [[ -s "$library" ]]; then
+            realpath -e -- "$library"
+
+            return
+        fi
+    done
+
+    return 1
+}
+
+ida::is_complete() {
+    local prefix="$1" version="$2"
+
+    [[ -x "$prefix/bin/python${version%.*}" ]] && ida::library "$prefix" "$version" >/dev/null
+}
+
+# List finished builds in BUILDS, and the ones this script made in OWN_BUILDS.
+ida::scan() {
+    local prefix version
+
+    BUILDS=()
+    OWN_BUILDS=()
+    CAN_REMOVE=false
+
+    for prefix in "$PYENV_DIR"/versions/ida-*; do
+        version="${prefix##*/ida-}"
+
+        [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || continue
+        ida::is_complete "$prefix" "$version" || continue
+
+        BUILDS+=("$version")
+
+        if [[ -f "$prefix/.dotfiles-ida" && ! -L "$prefix" ]]; then
+            OWN_BUILDS+=("$version")
+            CAN_REMOVE=true
+        fi
+    done
+}
+
+ida::status() {
+    local version
+
+    case "${#BUILDS[@]}" in
+        0) printf 'Not installed\n' ;;
+        1) printf '%s\n' "${BUILDS[0]}" ;;
+        *) printf '%s builds\n' "${#BUILDS[@]}" ;;
+    esac
+
+    for version in "${BUILDS[@]}"; do
+        cli::detail "$PYENV_DIR/versions/ida-$version"
+    done
+}
+
+# Print stable versions, newest first.
+ida::list_versions() {
+    "$PYENV" install --list | awk '$1 ~ /^[0-9]+\.[0-9]+\.[0-9]+$/ { print $1 }' | sort -rV
+}
+
+ida::resolve_version() {
+    local selector="${REQUESTED:-3}"
+
     if [[ "$selector" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
-        PYVER="$selector"
+        PYTHON_VERSION="$selector"
     else
-        PYVER="$(
-            pyenv install --list |
-                awk -v selected="$selector" '
-                    $1 ~ /^[0-9]+\.[0-9]+\.[0-9]+$/ && index($1, selected ".") == 1 { print $1 }
-                ' | LC_ALL=C sort -V | tail -n 1
-        )" || cli::die 'Could not read available versions from pyenv.'
-        [[ -n "$PYVER" ]] || cli::die "No stable pyenv CPython definition matches $selector."
+        [[ -x "$PYENV" ]] || cli::die 'Install pyenv first.'
+
+        PYTHON_VERSION="$(ida::list_versions | awk -v prefix="$selector." 'index($1, prefix) == 1' | head -n 1)"
+
+        [[ -n "$PYTHON_VERSION" ]] || cli::die "pyenv has no Python $selector."
     fi
-    ida::inspect "$PYVER"
-    [[ "$BUILD_STATE" != incomplete ]] || cli::die "Incomplete or linked IDA build: $PREFIX"
-    if [[ "$REBUILD" == true && "$BUILD_STATE" != absent && "$BUILD_STATE" != managed ]]; then
-        cli::die 'Only a managed, unshared IDA build can be rebuilt.'
+
+    PREFIX="$PYENV_DIR/versions/ida-$PYTHON_VERSION"
+}
+
+ida::folder_page() {
+    menu::ask_folder 'IDA Pro folder' 'The folder with idapyswitch in it' "$IDA_DIR"
+    IDA_DIR="$MENU_VALUE"
+}
+
+# Offer the latest patch release of the five newest Python 3 versions.
+ida::version_page() {
+    local version MENU_NOTE
+    local -a versions=() MENU_DETAILS=()
+
+    ida::find_app
+    MENU_NOTE="For ${IDA_SWITCH%/*}"
+
+    mapfile -t versions < <(ida::list_versions | awk -F . '$1 == 3 && !seen[$2]++' | head -n 5)
+
+    for version in "${versions[@]}"; do
+        if ida::is_complete "$PYENV_DIR/versions/ida-$version" "$version"; then
+            MENU_DETAILS+=(built)
+        else
+            MENU_DETAILS+=('')
+        fi
+    done
+
+    menu::page select 'Python version' "$MENU_INDEX" "${versions[@]}"
+    REQUESTED="${versions[MENU_INDEX]}"
+}
+
+ida::confirm_page() {
+    local action=Build MENU_ACCEPT=Build
+
+    ida::find_app
+    [[ -n "$IDA_SWITCH" ]] || cli::die 'IDA Pro not found. Use --ida-dir.'
+
+    ida::resolve_version
+
+    if [[ "$REBUILD" == false ]] && ida::is_complete "$PREFIX" "$PYTHON_VERSION"; then
+        action=Python
+        MENU_ACCEPT=Switch
     fi
-    if [[ "$REBUILD" == true || "$BUILD_STATE" == absent ]]; then
-        command -v pyenv >/dev/null 2>&1 || cli::die 'Install pyenv first.'
-        [[ "$(pyenv root)" == "$IDA_ROOT" ]] || cli::die 'Set PYENV_ROOT to the pyenv installation directory.'
-    fi
-    REVIEWED="$BUILD_KEY"
+
+    menu::confirm 'Python for IDA Pro' "$action" "$PREFIX" IDA "${IDA_SWITCH%/*}"
 }
 
 ida::page() {
-    local -a build=('Reuse a matching build' 'Rebuild the IDA Python version')
-    local -a output=('Normal' 'Verbose build log')
-    local action='Reuse' log=Normal
-    case "$1" in
-        0)
-            menu::input 'Python version' 'Latest stable Python 3' "$requested" version
-            requested="$MENU_VALUE"
-        ;;
-        1)
-            menu::input 'IDA directory' 'Auto-detect IDA' "$app_override" path
-            app_override="$MENU_VALUE"
-        ;;
-        2)
-            menu::page select 'Python build' "$MENU_INDEX" "${build[@]}"
-            if (( MENU_INDEX )); then REBUILD=true; else REBUILD=false; fi
-        ;;
-        3)
-            menu::page select 'Build output' "$MENU_INDEX" "${output[@]}"
-            if (( MENU_INDEX )); then BUILD_FLAGS=(--verbose); else BUILD_FLAGS=(); fi
-        ;;
-        4)
-            ida::paths || cli::die 'Check your pyenv root and versions directory.'
-            ida::select_app
-            ida::resolve
-            if [[ "$REBUILD" == true ]]; then action='Back up and rebuild'; fi
-            if [[ "$BUILD_STATE" == absent ]]; then action=Build; fi
-            if (( ${#BUILD_FLAGS[@]} )); then log=Verbose; fi
-            menu::review 'Python for IDA Pro' Python "$PYVER" "$action" "$PREFIX" Output "$log" Register "$IDA_SWITCH"
-        ;;
-    esac
-}
+    local -a pages=(ida::version_page ida::confirm_page)
 
-ida::lock() {
-    ida::paths || cli::die 'The pyenv root changed.'
-    mkdir -p -- "$VERSIONS_DIR"
-    exec 8< "$VERSIONS_DIR"
-    flock -n 8 || cli::die 'Another IDA setup is running.'
-    ida::inspect "$1"
-    [[ "$REVIEWED" == "$BUILD_KEY" ]] || cli::die 'The IDA build changed after review.'
-    SAVED=''
-    STARTED=false
-    READY=false
-    trap ida::cleanup EXIT
-    trap 'exit 129' HUP
-    trap 'exit 130' INT
-    trap 'exit 143' TERM
-}
+    if [[ "$MODE" != menu ]]; then
+        ida::confirm_page
 
-ida::save() {
-    [[ "$BUILD_STATE" == managed ]] || cli::die 'Cannot verify an unshared managed build.'
-    SAVED="$(mktemp -d -- "$IDA_ROOT/.dotfiles-ida.XXXXXXXX")/${PREFIX##*/}"
-    mv -nT -- "$PREFIX" "$SAVED"
-    [[ ! -L "$SAVED" && -d "$SAVED" && "$(state::id "$SAVED")" == "$BUILD_ID" ]] ||
-        cli::die 'Unexpected directory moved.'
-    cli::detail "Backup: $SAVED"
-}
-
-ida::cleanup() {
-    local failed
-    trap '' HUP INT TERM
-    [[ "$READY" == false ]] || return 0
-    if [[ "$STARTED" == true && -d "$PREFIX" && ! -L "$PREFIX" && -O "$PREFIX" ]]; then
-        failed="$(mktemp -d -- "$IDA_ROOT/.incomplete.XXXXXXXX")/${PREFIX##*/}"
-        mv -nT -- "$PREFIX" "$failed" && cli::warn "Incomplete build: $failed"
+        return
     fi
-    if [[ -n "$SAVED" && ( -e "$SAVED" || -L "$SAVED" ) ]]; then
-        mv -nT -- "$SAVED" "$PREFIX" || true
-        if [[ -e "$SAVED" || -L "$SAVED" ]]; then cli::warn "Recover the previous build from $SAVED"; fi
+
+    if [[ "$ASK_FOLDER" == true ]]; then
+        pages=(ida::folder_page "${pages[@]}")
+    fi
+
+    "${pages[$1]}"
+}
+
+ida::remove_page() {
+    if [[ "$MODE" == menu ]] && (( $1 == 0 )); then
+        menu::page select 'Remove a build' "$MENU_INDEX" "${OWN_BUILDS[@]}"
+        REQUESTED="${OWN_BUILDS[MENU_INDEX]}"
+
+        return
+    fi
+
+    # The files move instead of being deleted, since you may have installed packages in there.
+    menu::confirm "Remove Python $REQUESTED" \
+        Move "$PYENV_DIR/versions/ida-$REQUESTED" \
+        To "$PYENV_DIR/removed" \
+        IDA 'must be on another Python first'
+}
+
+ida::compile() {
+    local -a flags=()
+
+    if [[ "$VERBOSE" == true ]]; then
+        flags=(--verbose)
+    fi
+
+    env PYENV_ROOT="$PYENV_DIR" \
+        PYTHON_CONFIGURE_OPTS='--enable-shared --enable-optimizations --with-lto' \
+        PYTHON_CFLAGS='-march=native -mtune=native' \
+        "$PYENV" install "${flags[@]}" "$PYTHON_VERSION:ida-$PYTHON_VERSION"
+}
+
+# Move a build out of pyenv. You may have installed packages in it, so keep the files.
+ida::set_aside() {
+    local version="$1"
+
+    MOVED_TO="$PYENV_DIR/removed/ida-$version-$(date +%Y%m%d-%H%M%S)"
+
+    mkdir -p -- "$PYENV_DIR/removed"
+    mv -T -- "$PYENV_DIR/versions/ida-$version" "$MOVED_TO"
+}
+
+ida::restore() {
+    if [[ -n "$BACKUP" && -d "$BACKUP" ]]; then
+        rm -rf -- "${PREFIX:?}"
+        mv -T -- "$BACKUP" "$PREFIX"
+        cli::warn 'The old build is back in place.'
+    fi
+}
+
+ida::build() {
+    local label="Python $PYTHON_VERSION build"
+
+    [[ -x "$PYENV" ]] || cli::die 'Install pyenv first.'
+
+    BACKUP=''
+
+    if [[ -e "$PREFIX" ]]; then
+        [[ -f "$PREFIX/.dotfiles-ida" && ! -L "$PREFIX" ]] ||
+            cli::die "$PREFIX is broken or was not built by this script. Move it away first."
+
+        trap ida::restore EXIT
+        ida::set_aside "$PYTHON_VERSION"
+        BACKUP="$MOVED_TO"
+    fi
+
+    if [[ "$VERBOSE" == true ]]; then
+        ida::compile || cli::die 'The build failed.'
+    else
+        cli::run "$label" ida::compile || exit 1
+    fi
+
+    ida::is_complete "$PREFIX" "$PYTHON_VERSION" || cli::die "$PREFIX has no libpython."
+    touch -- "$PREFIX/.dotfiles-ida"
+
+    if [[ -n "$BACKUP" ]]; then
+        trap - EXIT
+        cli::detail "The old build is in $BACKUP"
     fi
 }
 
 ida::install() {
-    local marker
-    ida::lock "$PYVER"
-    if [[ "$REBUILD" == true && "$BUILD_STATE" != absent ]]; then ida::save; fi
-    if [[ "$REBUILD" == true || "$BUILD_STATE" == absent ]]; then
-        cli::step "Building Python $PYVER as ida-$PYVER"
-        [[ ! -e "$PREFIX" && ! -L "$PREFIX" ]] || cli::die "Unexpected path: $PREFIX"
-        STARTED=true
-        env PYTHON_CONFIGURE_OPTS='--enable-shared --enable-optimizations --with-lto' \
-            PYTHON_CFLAGS='-march=native -mtune=native' pyenv install "${BUILD_FLAGS[@]}" "$PYVER:ida-$PYVER"
-        [[ ! -L "$PREFIX" && -d "$PREFIX" && -O "$PREFIX" ]] && ida::artifacts "$PREFIX" "$PYVER" ||
-            cli::die "No valid Python $PYVER installation inside $PREFIX."
-        marker="$PREFIX/.dotfiles-ida"
-        [[ ! -e "$marker" && ! -L "$marker" ]] || cli::die 'Unexpected build record.'
-        (umask 077; set -C; printf '%s %s %s\n' "$PYVER" "$BUILD_ID" "$ARTIFACTS" > "$marker")
+    if [[ "$REBUILD" == true ]] || ! ida::is_complete "$PREFIX" "$PYTHON_VERSION"; then
+        ida::build
     fi
-    READY=true
-    cli::success 'Validate Python build' "$PYVER"
-    [[ "$(stat -Lc '%d:%i:%s:%y' -- "$IDA_SWITCH")" == "$SWITCH_ID" ]] || cli::die 'The IDA installation changed.'
-    cli::step 'Registering Python with IDA Pro'
-    "$IDA_SWITCH" --force-path "$LIBPY" || cli::die "Registration failed. The build is still available: $PREFIX"
-    cli::summary "IDA Pro registered with Python $PYVER"
+
+    cli::run idapyswitch \
+        "$IDA_SWITCH" --force-path "$(ida::library "$PREFIX" "$PYTHON_VERSION")" || exit 1
 }
 
-main() {
-    local requested='' app_override='' mode=menu REBUILD=false
-    local -a BUILD_FLAGS=()
-    local match=false i switched=false remove_version=''
+ida::remove() {
+    [[ " ${OWN_BUILDS[*]} " == *" $REQUESTED "* ]] || cli::die "This script did not build Python $REQUESTED."
 
-    if [[ "${1:-}" != --help && "${1:-}" != -h ]]; then common::user_setup "$@"; fi
+    ida::set_aside "$REQUESTED"
+    cli::success "moved Python $REQUESTED to $MOVED_TO"
+}
 
-    if [[ $# == 1 && "$1" == --status ]]; then
-        ida::scan
-        ida::status
-        return
+ida::parse_args() {
+    if (( $# )); then
+        MODE=review
     fi
-    (( $# == 0 )) || mode=review
+
     while (( $# )); do
         case "$1" in
-            -h|--help) ida::usage; return 0 ;;
-            -v|--verbose) BUILD_FLAGS=(--verbose) ;;
+            -v|--verbose) VERBOSE=true ;;
             --rebuild) REBUILD=true ;;
             --remove) OPERATION=remove ;;
-            --switched) switched=true ;;
-            --yes) mode=yes ;;
+            --yes) MODE=yes ;;
+
             --ida-dir)
-                [[ $# -ge 2 && -n "$2" && "$2" != -* ]] || cli::die '--ida-dir requires a path.'
-                [[ -z "$app_override" ]] || cli::die '--ida-dir was supplied twice.'
-                app_override="$2"
+                [[ -n "${2:-}" && "$2" != -* ]] || cli::die '--ida-dir needs a folder.'
+                IDA_DIR="$2"
                 shift
             ;;
+
             -*) cli::die "Unknown option: $1" ;;
+
             *)
-                [[ -z "$requested" ]] || cli::die "Unexpected extra argument: $1"
-                requested="$1"
+                [[ "$1" =~ ^[0-9]+\.[0-9]+(\.[0-9]+)?$ ]] || cli::die 'Use a version like 3.12 or 3.12.5.'
+                REQUESTED="$1"
             ;;
         esac
+
         shift
     done
 
-    [[ -z "$requested" || "$requested" =~ ^[0-9]+\.[0-9]+(\.[0-9]+)?$ ]] || cli::die 'Expected X.Y or X.Y.Z.'
-    if [[ -d "$IDA_ROOT/bin" ]]; then PATH="$PATH:$IDA_ROOT/bin"; fi
-    if [[ "$OPERATION" == remove ]]; then
-        [[ -z "$app_override" && "$REBUILD" == false && "${#BUILD_FLAGS[@]}" == 0 ]] || cli::die 'Do not combine --remove with build options.'
-        if [[ "$mode" == yes ]]; then
-            [[ -n "$requested" && "$switched" == true ]] || cli::die 'Removal with --yes requires a version and --switched.'
-        fi
-        if [[ -z "$requested" ]]; then
-            [[ "$switched" == false ]] || cli::die 'Specify a version with --switched.'
-            mode=menu
-        fi
-    elif [[ "$switched" == true ]]; then
-        cli::die '--switched requires --remove.'
+    [[ "$OPERATION" == remove ]] || return 0
+
+    if [[ "$MODE" == yes && -z "$REQUESTED" ]]; then
+        cli::die '--remove --yes needs a version.'
     fi
 
-    if [[ "$mode" == menu || "$OPERATION" == remove ]]; then ida::scan; fi
-    if [[ "$OPERATION" == remove ]]; then
-        [[ -z "$requested" || "$requested" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || cli::die 'Removal requires the full X.Y.Z version.'
-        remove_version="$requested"
-        if [[ -n "$requested" ]]; then
-            for i in "${!IDA_VERSIONS[@]}"; do
-                if [[ "${IDA_VERSIONS[i]}" == "$requested" ]]; then match=true; fi
-            done
-            if [[ "$match" == false ]]; then
-                if [[ "$IDA_STATUS" == 'Check pyenv root' || -e "$IDA_ROOT/versions/ida-$requested" || -L "$IDA_ROOT/versions/ida-$requested" ]]; then
-                    cli::die 'Cannot verify an unshared, managed build. Check --status.'
-                fi
-                cli::summary "IDA Python $requested is not installed"
-                return
-            fi
-        elif [[ "$CAN_REMOVE" == false ]]; then
-            cli::summary 'No removable IDA builds'
-            return
+    if [[ -z "$REQUESTED" ]]; then
+        MODE=menu
+    fi
+}
+
+main() {
+    if [[ "${1:-}" == --help || "${1:-}" == -h ]]; then
+        ida::usage
+
+        return
+    fi
+
+    common::user_setup "$@"
+
+    PYENV_DIR="${PYENV_ROOT:-$HOME/.pyenv}"
+    PYENV="$PYENV_DIR/bin/pyenv"
+    ida::scan
+
+    if [[ "${1:-}" == --status ]]; then
+        ida::status
+
+        return
+    fi
+
+    ida::parse_args "$@"
+
+    if [[ "$OPERATION" == remove && "$CAN_REMOVE" == false ]]; then
+        printf 'Nothing to remove.\n'
+
+        return
+    fi
+
+    ASK_FOLDER=false
+
+    if [[ "$OPERATION" == install && "$MODE" == menu ]]; then
+        [[ -x "$PYENV" ]] || cli::die 'Install pyenv first.'
+        ida::find_app
+
+        if [[ -z "$IDA_SWITCH" ]]; then
+            ASK_FOLDER=true
         fi
     fi
 
-    menu::wizard "$mode" 'Python for IDA Pro' \
-        'Build or register' ida::page 4 \
-        'Remove a build' ida::remove_page 1
+    menu::wizard "$MODE" 'Python for IDA Pro' \
+        'Build or switch' ida::page 0 \
+        Remove ida::remove_page 1
+
+    cli::start 'Python for IDA Pro'
+
     if [[ "$OPERATION" == remove ]]; then
-        ida::lock "$remove_version"
-        ida::save
-        READY=true
-        cli::summary "Removed IDA Python $remove_version"
+        ida::remove
     else
         ida::install
     fi

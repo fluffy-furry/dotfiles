@@ -2,62 +2,143 @@
 set -euo pipefail
 
 source "$(CDPATH= cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)/../lib/setup.sh"
-
-ADD_PATH=false
-DEPS=(libxcb-cursor0 qtwayland5)
+source "$LIB_DIR/profiles.sh"
 
 PROFILE_TOOL=ida
-REMOVE_TITLE='Remove IDA from PATH'
-KEEP='IDA, system packages and other startup settings'
+REMOVE_TITLE='Take IDA off PATH'
+MODE=menu
+ADD_PATH=false
+PACKAGES=(libxcb-cursor0 qtwayland5)
 
-source "$LIB_DIR/profiles.sh"
-source "$LIB_DIR/tool_menu.sh"
-if [[ "${1:-}" == --help || "${1:-}" == -h ]]; then
-    profile::usage 'Install the Linux dependencies for IDA Pro 9.0.' \
-        '    --path' 'add ~/idapro-9.0 to PATH'
-fi
-common::user_setup "$@"
-
-profile::settings() {
-    [[ "$1" == - ]] || cli::die 'Invalid IDA PATH record.'
+profile::block() {
     BLOCK='export PATH="$PATH:$HOME/idapro-9.0"'
 }
 
-profile::external() {
-    grep -Eq '^[[:blank:]]*(export[[:blank:]]+)?PATH=.*idapro-9\.0([/:"[:blank:]]|$)' <<< "$ORIGINAL"
+profile::is_personal() {
+    grep -Eq '^[[:blank:]]*(export[[:blank:]]+)?PATH=.*idapro-9\.0([/:"[:blank:]]|$)' <<< "$CONTENT"
 }
 
-profile::status() {
+ida::usage() {
+    cli::usage './scripts/fix_ida_pro_9_0.sh [options]' 'Install the libraries IDA Pro 9.0 needs.' \
+        '--path' 'also add ~/idapro-9.0 to PATH' \
+        '--remove' 'take IDA off PATH' \
+        '--yes' 'do not ask' \
+        '--status' 'check the current setup'
+}
+
+ida::status() {
     local package count=0
-    for package in "${DEPS[@]}"; do
-        if [[ "$(dpkg-query -W -f='${db:Status-Status}' "$package" 2>/dev/null || true)" == installed ]]; then
+
+    for package in "${PACKAGES[@]}"; do
+        if packages::installed "$package"; then
             count=$((count + 1))
         fi
     done
-    printf '%s/%s packages' "$count" "${#DEPS[@]}"
-    if (( PROFILE_COUNT )); then printf ', PATH enabled'; fi
-    if (( PROFILE_KEPT )); then printf ', %s protected' "$PROFILE_KEPT"; fi
-    printf '\n'
+
+    if (( count == ${#PACKAGES[@]} )); then
+        printf 'Installed\n'
+    elif (( count > 0 )); then
+        printf '%s of %s\n' "$count" "${#PACKAGES[@]}"
+    else
+        printf 'Not installed\n'
+    fi
+
+    profile::print
 }
 
-for file in "$ZSHRC" "$HOME/.bashrc" "$HOME/.profile"; do profile::add "$file"; done
-profile::run 'IDA Pro 9.0 dependencies' tools::dependencies 1 'Install dependencies' "$@"
+ida::page() {
+    local step="$1"
+    local -a FIELDS=()
 
-if [[ "$ADD_PATH" == true ]]; then profile::lock; fi
-cli::step 'Updating package index'
-common::run_privileged apt-get update
+    if (( step == 0 )); then
+        menu::page select 'IDA Pro 9.0 libraries' "$MENU_INDEX" 'Libraries only' 'Libraries + ~/idapro-9.0 in PATH'
+        ADD_PATH=false
 
-cli::step "Installing ${DEPS[*]}"
-common::run_privileged apt-get install -y "${DEPS[@]}"
-cli::success 'Install dependencies'
+        if (( MENU_INDEX == 1 )); then
+            ADD_PATH=true
+        fi
 
-if [[ "$ADD_PATH" == false ]]; then
-    cli::summary 'IDA Pro dependencies installed'
-    exit 0
-fi
+        return
+    fi
 
-for i in "${!PROFILES[@]}"; do
-    if [[ -f "${PROFILES[i]}" ]]; then profile::apply "$i"; fi
-done
-change::commit
-cli::summary 'IDA Pro dependencies installed'
+    FIELDS+=(Packages "${PACKAGES[*]}")
+
+    if [[ "$ADD_PATH" == true ]]; then
+        profile::add_fields Edit absent
+    fi
+
+    menu::confirm 'IDA Pro 9.0 libraries' "${FIELDS[@]}"
+}
+
+main() {
+    local file index
+
+    if [[ "${1:-}" == --help || "${1:-}" == -h ]]; then
+        ida::usage
+
+        return
+    fi
+
+    common::user_setup "$@"
+
+    for file in "$ZSHRC" "$HOME/.bashrc" "$HOME/.profile"; do
+        if [[ -f "$file" ]]; then
+            profile::add "$file"
+        fi
+    done
+
+    profile::scan
+
+    if (( $# )); then
+        MODE=review
+    fi
+
+    while (( $# )); do
+        case "$1" in
+            --status)
+                ida::status
+
+                return
+            ;;
+
+            --path) ADD_PATH=true ;;
+            --remove) OPERATION=remove ;;
+            --yes) MODE=yes ;;
+            *) cli::die "Unknown option: $1" ;;
+        esac
+
+        shift
+    done
+
+    if [[ "$OPERATION" == remove && "$CAN_REMOVE" == false ]]; then
+        printf 'Nothing to remove.\n'
+
+        return
+    fi
+
+    menu::wizard "$MODE" 'IDA Pro 9.0 libraries' \
+        Install ida::page 1 \
+        "$REMOVE_TITLE" profile::remove_page 0
+
+    cli::start 'IDA Pro 9.0'
+
+    if [[ "$OPERATION" == remove ]]; then
+        profile::remove
+
+        return
+    fi
+
+    packages::require "${PACKAGES[@]}"
+
+    if (( ${#MISSING[@]} == 0 )); then
+        cli::detail 'Libraries already installed'
+    fi
+
+    if [[ "$ADD_PATH" == true ]]; then
+        for index in "${!PROFILE_FILES[@]}"; do
+            profile::install "$index"
+        done
+    fi
+}
+
+main "$@"

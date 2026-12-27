@@ -3,39 +3,49 @@
 LIB_DIR="$(CDPATH= cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 source "$LIB_DIR/cli.sh"
 source "$LIB_DIR/menu.sh"
+source "$LIB_DIR/packages.sh"
 
 OPERATION=install
 CAN_REMOVE=false
 
-# Embedded mode changes navigation, never approval.
+# The launcher passes this.
 if [[ "${1:-}" == --from-menu ]]; then
-    (( $# == 1 )) || cli::die 'Unexpected menu arguments.'
     UI_EMBEDDED=true
+
+    # The launcher left its screen up. Close it if setup fails before the first page.
+    SCREEN_OPEN=true
     shift
 fi
 
 common::require_linux() {
-    [[ "$(uname -s)" == Linux ]] || cli::die 'This script supports Linux only.'
+    [[ "$(uname -s)" == Linux ]] || cli::die 'This only runs on Linux.'
 }
 
 common::run_privileged() {
-    if [[ "$EUID" -eq 0 ]]; then
+    if (( EUID == 0 )); then
         "$@"
     else
         sudo -- "$@"
     fi
 }
 
-# Keep profile data, receipts and any commands they refer to outside the root process.
+# Switch back to the user who called sudo, so root does not end up owning their files.
 common::user_setup() {
     common::require_linux
+
     if (( EUID == 0 )) && [[ -n "${SUDO_USER:-}" ]]; then
-        [[ "$(id -u -- "$SUDO_USER")" =~ ^[1-9][0-9]*$ ]] || cli::die 'Expected a non-root invoking user.'
-        if [[ "$UI_EMBEDDED" == true ]]; then set -- --from-menu; fi
+        [[ "$(id -u -- "$SUDO_USER")" =~ ^[1-9][0-9]*$ ]] || cli::die 'Run this as your normal user.'
+
+        if [[ "$UI_EMBEDDED" == true ]]; then
+            set -- --from-menu
+        fi
+
         exec sudo -H -u "$SUDO_USER" -- "$0" "$@"
     fi
+
     if (( EUID == 0 )) && [[ "${1:-}" != --status ]]; then
-        cli::die 'Run as your user or with sudo from your account.'
+        cli::die 'Run this as your normal user.'
     fi
-    [[ "${HOME:-}" == /* && "$HOME" != / ]] || cli::die 'Expected an absolute home directory.'
+
+    [[ "${HOME:-}" == /* && "$HOME" != / ]] || cli::die 'HOME is not set to a folder.'
 }

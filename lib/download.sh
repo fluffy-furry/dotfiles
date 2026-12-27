@@ -1,83 +1,123 @@
 #!/usr/bin/env bash
 
-# A curl status record has 12 fields. Its byte counts already include unit suffixes.
-download::panel() {
-    local percent="$1" total="$2" received="$3" speed="$4" eta="$5"
-    local width=$((UI_WIDTH - 7)) bar fill rest line stats
+# Print bytes as megabytes with one decimal.
+download::megabytes() {
+    local bytes="$1"
 
-    printf -v line '%*s' "$width" ''
-    line="${line// /─}"
-
-    cli::paint '90' "  ╭─ transfer ${line:11}╮"
-    printf '\n  │ '
-
-    if [[ "$total" == 0 ]]; then
-        printf '%-*s' "$((width - 2))" 'Waiting for transfer size'
-    else
-        bar=$((width - 7))
-        fill=$((bar * 10#$percent / 100))
-
-        printf -v rest '%*s' "$((bar - fill))" ''
-        printf -v fill '%*s' "$fill" ''
-
-        cli::paint '36' "${fill// /█}"
-        cli::paint '90' "${rest// /░}"
-        printf ' %3s%%' "$percent"
-    fi
-
-    printf ' │\n  │ '
-    printf -v stats '%s / %s   %s/s   ETA %s' "$received" "$total" "$speed" "$eta"
-    printf '%-*s │\n' "$((width - 2))" "$stats"
-
-    cli::paint '90' "  ╰${line}╯"
-    printf '\n'
+    printf '%s.%s' "$((bytes / 1048576))" "$((bytes % 1048576 * 10 / 1048576))"
 }
 
+# Read the size from the last response. Earlier ones are redirects and retries.
+download::total() {
+    local headers="$1" name value total=0
+
+    while IFS=': ' read -r name value; do
+        case "${name,,}" in
+            http/*) total=0 ;;
+
+            content-length)
+                value="${value%$'\r'}"
+
+                if [[ "$value" =~ ^[0-9]+$ ]]; then
+                    total="$value"
+                fi
+            ;;
+        esac
+    done < "$headers"
+
+    printf '%s\n' "$total"
+}
+
+download::draw() {
+    local label="$1" received="$2" total="$3"
+    local stats bar rest width filled
+
+    printf '\r\033[K  %s ' "$label"
+
+    if (( total == 0 )); then
+        printf '%s MB' "$(download::megabytes "$received")"
+
+        return
+    fi
+
+    printf -v stats '%3s%%  %s/%s MB' \
+        "$((received * 100 / total))" \
+        "$(download::megabytes "$received")" \
+        "$(download::megabytes "$total")"
+
+    # One spare column stops the line from wrapping, which would leave old frames behind.
+    width=$((UI_WIDTH - ${#label} - ${#stats} - 8))
+
+    if (( width >= 8 )); then
+        filled=$((width * received / total))
+        printf -v bar '%*s' "$filled" ''
+        printf -v rest '%*s' "$((width - filled))" ''
+
+        cli::paint '1;33' '['
+        cli::paint '1;36' "${bar// /$UI_FULL}"
+        cli::paint 90 "${rest// /$UI_EMPTY}"
+        cli::paint '1;33' '] '
+    fi
+
+    printf '%s' "$stats"
+}
+
+# Watch the size of the file, because the columns of curl's own meter change between releases.
+# Stdin carries curl's errors and closes when curl exits, including after Ctrl+C.
 download::meter() {
-    local record line visible=false
-    local -a fields
+    local label="$1" file="$2" headers="$3"
+    local line='' errors='' total=0 received rc
 
-    while IFS= read -r -d $'\r' record || [[ -n "$record" ]]; do
-        while IFS= read -r line; do
-            case "$line" in
-                ''|*'% Total    % Received'*|*'Dload  Upload   Total'*) continue ;;
-            esac
+    while true; do
+        rc=0
+        IFS= read -r -t 0.1 line || rc=$?
 
-            if [[ "$visible" == true ]]; then
-                printf '\033[4A\033[J'
-                visible=false
-            fi
+        if (( rc == 0 )); then
+            errors+="$line"$'\n'
+            continue
+        fi
 
-            read -ra fields <<< "$line"
+        # A status above 128 is a timeout. Anything else is the end of the input.
+        (( rc > 128 )) || break
 
-            if [[ ${#fields[@]} == 12 && ${fields[2]} =~ ^([0-9]{1,2}|100)$ && ${fields[9]} == *:* ]]; then
-                download::panel "${fields[2]}" "${fields[1]}" "${fields[3]}" "${fields[11]}" "${fields[10]}"
-                visible=true
-            else
-                printf '%s\n' "$line"
-            fi
-        done <<< "$record"
+        if (( total == 0 )); then
+            total="$(download::total "$headers")"
+        fi
+
+        received="$(stat -c %s -- "$file" 2>/dev/null)" || received=0
+
+        # A redirect body or a restarted transfer can briefly disagree with the total.
+        if (( total > 0 && received > total )); then
+            received=$total
+        fi
+
+        download::draw "$label" "$received" "$total"
     done
 
-    if [[ "$visible" == true ]]; then
-        printf '\033[4A\033[J'
-    fi
+    printf '\r\033[K%s' "$errors$line"
 }
 
-common::curl_https() {
-    local -a flags=(-q --fail --location --retry 3 --proto '=https' --proto-redir '=https')
-    local UI_WIDTH
+common::download() {
+    local label="$1" url="$2" file="$3" headers="$3.headers" rc=0 UI_WIDTH
+    local -a flags=(
+        -q --fail --location --retry 3 --silent --show-error
+        --proto '=https' --proto-redir '=https'
+    )
 
-    cli::measure >&2
+    cli::measure
 
-    if ! cli::terminal >&2; then
-        curl "${flags[@]}" --silent --show-error "$@"
-    elif ! cli::color >&2 || ! cli::utf8 || (( UI_WIDTH < 60 )); then
-        curl "${flags[@]}" --progress-bar "$@"
+    if cli::terminal; then
+        : > "$headers"
+
+        curl "${flags[@]}" --dump-header "$headers" --output "$file" "$url" 2>&1 |
+            download::meter "$label" "$file" "$headers" || rc=$?
+
+        rm -f -- "$headers"
     else
-        # Keep the payload on the original stdout. Only curl's stderr enters the meter.
-        {
-            LC_ALL=C curl "${flags[@]}" "$@" 2>&1 >&3 | download::meter >&2
-        } 3>&1
+        curl "${flags[@]}" --output "$file" "$url" || rc=$?
     fi
+
+    (( rc == 0 )) || return "$rc"
+
+    cli::success "$label, $(download::megabytes "$(stat -c %s -- "$file")") MB"
 }
