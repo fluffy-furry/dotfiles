@@ -1,37 +1,21 @@
 #!/usr/bin/env bash
 
-UI_WIDTH=72
-UI_EMBEDDED=false
-UI_FIELD=0
-UI_BASE=''
-UI_TEXT=''
-UI_COLORS=('1;36' '1;32' '1;35' '1;34' '1;33' '1;31' '1;36')
-UI_GRADIENT=('1;32' '1;36' '1;36' '1;34' '1;35')
+# Everything here has to run on Bash 3.2, the version that comes with macOS.
 
-case "${COLORTERM:-}:${TERM:-}" in
-    truecolor:*|24bit:*|*:*direct*)
-        UI_BASE='48;2;36;39;58'
-        UI_TEXT='38;2;202;211;245'
-        UI_GRADIENT=('38;2;166;218;149' '38;2;139;213;202' '38;2;145;215;227' '38;2;138;173;244' '38;2;183;189;248')
-        UI_COLORS=('38;2;98;234;255' '38;2;166;227;161' '38;2;245;194;231' '38;2;180;190;254'
-                   '38;2;249;226;175' '38;2;250;179;135' '38;2;148;226;213')
-    ;;
-    *:*256color*)
-        UI_BASE='48;5;235'
-        UI_TEXT='38;5;189'
-        UI_GRADIENT=('38;5;150' '38;5;116' '38;5;117' '38;5;111' '38;5;147')
-        UI_COLORS=('38;5;87' '38;5;156' '38;5;218' '38;5;147' '38;5;229' '38;5;215' '38;5;122')
-    ;;
-esac
+UI_WIDTH=68
+UI_EMBEDDED=false
+UI_BOX_OPEN=false
 
 cli::terminal() {
     [[ -t 1 && -n "${TERM:-}" && "$TERM" != dumb ]]
 }
 
-cli::color() {
-    [[ -z "${NO_COLOR+x}" && -z "${DOTFILES_NO_COLOR:-}" ]] || return 1
-    [[ -n "${DOTFILES_COLOR:-}" ]] || cli::terminal
-}
+# Decide once, because output captured with $(...) never looks like a terminal.
+UI_COLOR=false
+
+if [[ -z "${NO_COLOR+x}" ]] && cli::terminal; then
+    UI_COLOR=true
+fi
 
 cli::utf8() {
     case "${LC_ALL:-${LC_CTYPE:-${LANG:-}}}" in
@@ -40,206 +24,253 @@ cli::utf8() {
     esac
 }
 
-# Measure the destination even when stdin is a pipe or /dev/null.
-cli::measure() {
-    local columns="${COLUMNS:-}"
+if cli::utf8; then
+    UI_TOP='┌──┤'
+    UI_TOP_END='├'
+    UI_BOTTOM='└──┤'
+    UI_CORNER='└──'
+    UI_LINE='─'
+    UI_SIDE='│'
+    UI_BLOCK='▌'
+    UI_BLOCK_EMPTY='▌'
+    UI_CURSOR='█'
+else
+    UI_TOP='+--['
+    UI_TOP_END=']'
+    UI_BOTTOM='+--['
+    UI_CORNER='+--'
+    UI_LINE='-'
+    UI_SIDE='|'
+    UI_BLOCK='#'
+    UI_BLOCK_EMPTY='.'
+    UI_CURSOR='_'
+fi
 
-    if [[ -t 1 ]]; then
-        { columns="$(stty size 2>/dev/null || true)"; } <&1
-        columns="${columns##* }"
-    fi
+# Color is what tells the two halves of the bar apart.
+if [[ "$UI_COLOR" == false ]]; then
+    UI_BLOCK_EMPTY='.'
+fi
 
-    UI_WIDTH=72
-
-    if [[ "$columns" =~ ^[1-9][0-9]?$ ]] && (( columns < UI_WIDTH )); then
-        UI_WIDTH=$columns
-    fi
-}
-
+# Use only the 16 palette colors, so output follows the terminal theme.
 cli::paint() {
-    if cli::color; then
-        printf '\033[%sm%s\033[0m' "$1" "$2"
+    local style="$1" text="$2"
+
+    if [[ "$UI_COLOR" == true ]]; then
+        printf '\033[%sm%s\033[0m' "$style" "$text"
     else
-        printf '%s' "$2"
+        printf '%s' "$text"
     fi
 }
 
-# Use Macchiato only for interactive rows, never for redirected or standalone output.
-cli::panel_colors() {
-    UI_PANEL_COLOR=false
-    UI_PANEL_START=''
-    UI_PANEL_RESET=$'\033[0m'
+# Shorten a path in the home folder.
+cli::tidy() {
+    local text="$1"
 
-    if cli::color; then
-        UI_PANEL_COLOR=true
-        if [[ -n "$UI_BASE" ]] && cli::terminal; then
-            UI_PANEL_START=$'\033['"${UI_BASE};${UI_TEXT}m"
-            UI_PANEL_RESET=$'\033[22;'"${UI_TEXT}m"
-        fi
+    if [[ "${HOME:-}" == /?* && "$text" == "$HOME"/* ]]; then
+        text="~${text#"$HOME"}"
     fi
+
+    printf '%s' "$text"
 }
 
-# Build a complete row, including its reset, before writing any terminal escapes.
-cli::panel_row() {
-    local width="$1" style text
-    shift
+cli::repeat() {
+    local character="$1" count="$2"
 
-    UI_ROW="$UI_PANEL_START"
-    UI_ROW_LENGTH=0
-    while (( $# >= 2 && UI_ROW_LENGTH < width )); do
-        style="$1"
-        text="${2:0:width-UI_ROW_LENGTH}"
-        shift 2
+    printf -v REPEATED '%*s' "$count" ''
+    REPEATED="${REPEATED// /$character}"
+}
 
-        if [[ "$UI_PANEL_COLOR" == true && -n "$style" ]]; then
-            UI_ROW+=$'\033['"${style}m$text$UI_PANEL_RESET"
-        else
-            UI_ROW+="$text"
-        fi
-        UI_ROW_LENGTH=$((UI_ROW_LENGTH + ${#text}))
+# Set HEX to that many random bytes.
+cli::random_hex() {
+    local count="$1" byte index
+
+    HEX=''
+
+    for (( index = 0; index < count; index++ )); do
+        printf -v byte '%02x ' "$((RANDOM % 256))"
+        HEX+="$byte"
     done
 
-    if [[ -n "$UI_PANEL_START" ]]; then
-        # GNU Screen normally erases with the default background, not the active one.
-        if [[ "$TERM" == screen* ]]; then
-            printf -v UI_ROW '%s%*s' "$UI_ROW" "$((width - UI_ROW_LENGTH))" ''
-            UI_ROW_LENGTH=$width
-        else
-            UI_ROW+=$'\033[K'
-        fi
-        UI_ROW+=$'\033[0m'
-    fi
-    UI_ROW+=$'\n'
+    HEX="${HEX% }"
 }
 
-cli::logo() {
-    local i color label value block='##'
-    local -a row
-    local -a lines=(
-        '     _       _    __ _ _'
-        '  __| | ___ | |_ / _(_) | ___  ___'
-        ' / _` |/ _ \| __| |_| | |/ _ \/ __|'
-        '| (_| | (_) | |_|  _| | |  __/\__ \'
-        ' \__,_|\___/ \__|_| |_|_|\___||___/'
-    )
+# Set HEX to the next of the words that spell something, three draws each.
+UI_WORDS=(
+    '13 37 c0 de' 'de ad be ef' '0b ad c0 de' 'ca fe ba be'
+    '8b ad f0 0d' 'fe ed fa ce' 'de ad c0 de' 'd0 0d fe ed'
+)
+UI_WORD_DRAWS=0
 
-    if ! cli::terminal || (( UI_WIDTH < 36 )); then
-        return 0
-    fi
-
-    cli::panel_colors
-    cli::utf8 && block='██'
-    for i in "${!lines[@]}"; do
-        row=("${UI_GRADIENT[i]}" "${lines[i]}")
-
-        if (( UI_WIDTH >= 68 && $# >= 2 )); then
-            printf -v label '%*s%-10s' "$((40 - ${#lines[i]}))" '' "$1:"
-            value="${2//[[:cntrl:]]/}"
-            row+=("${UI_COLORS[i]}" "$label" '' "$value")
-            shift 2
-        elif (( UI_WIDTH >= 68 && i == 4 )) && [[ "$UI_PANEL_COLOR" == true ]]; then
-            printf -v label '%*s' "$((40 - ${#lines[i]}))" ''
-            row+=('' "$label")
-            for color in '1;31' "${UI_COLORS[5]}" "${UI_COLORS[4]}" "${UI_COLORS[1]}" "${UI_COLORS[6]}" \
-                         "${UI_GRADIENT[@]}" "${UI_COLORS[2]}"; do
-                row+=("$color" "$block")
-            done
-        fi
-
-        cli::panel_row "$((UI_WIDTH - 1))" "${row[@]}"
-        printf '%s' "$UI_ROW"
-    done
+cli::next_word() {
+    HEX="${UI_WORDS[UI_WORD_DRAWS / 3 % ${#UI_WORDS[@]}]}"
+    UI_WORD_DRAWS=$((UI_WORD_DRAWS + 1))
 }
 
-cli::section() {
-    local line char='-' width=$((UI_WIDTH - ${#1} - 6))
+# Scripts print their progress inside a box: start, steps, finish.
+cli::start() {
+    local title="$1"
 
-    if cli::terminal; then
-        printf '\n'
-    fi
+    cli::repeat "$UI_LINE" "$((UI_WIDTH - ${#title} - 7))"
+    UI_BOX_OPEN=true
 
-    cli::paint '1;35' ' ::'
-    cli::paint '1' " $1"
-
-    if cli::terminal && (( width > 2 )); then
-        cli::utf8 && char='─'
-        printf -v line '%*s' "$width" ''
-        cli::paint '90' " ${line// /$char}"
-    fi
-
+    printf '\n  '
+    cli::paint 90 "$UI_TOP"
+    cli::paint 1 " $title "
+    cli::paint 90 "$UI_TOP_END$REPEATED"
     printf '\n'
 }
 
-cli::detail() {
-    printf '    %s\n' "$*"
-}
-
-cli::field() {
-    local label
-
-    if cli::terminal && (( 16 + ${#2} > UI_WIDTH )); then
-        printf -v label '  %s\n    ' "$1"
-    else
-        printf -v label '  %-12s  ' "$1"
-    fi
-
-    cli::paint "${UI_COLORS[UI_FIELD % ${#UI_COLORS[@]}]}" "$label"
-    UI_FIELD=$((UI_FIELD + 1))
-    printf '%s\n' "$2"
-}
-
 cli::step() {
-    cli::paint '1;36' '  >'
-    printf ' %s\n' "$*"
-}
+    local label state="$2" style="${3:-1;32}" room padding
 
-cli::status() {
-    local prefix="$1" label="$2" result="$3" color="$4" dots
-    local width=$((UI_WIDTH - ${#prefix} - ${#label} - ${#result} - 8))
+    label="$(cli::tidy "$1")"
+    room=$((UI_WIDTH - ${#state} - 4))
 
-    cli::paint "$color" "$prefix"
-    printf ' %s ' "$label"
-
-    if cli::terminal && (( width >= 2 )); then
-        printf -v dots '%*s' "$width" ''
-        cli::paint '90' "${dots//  /. } "
+    # Keep the end of a long path, since that part names the file.
+    if (( ${#label} > room )); then
+        label="...${label:${#label} - room + 3}"
     fi
 
-    printf '[ '
-    cli::paint "$color" "$result"
-    printf ' ]\n'
+    printf -v padding '%*s' "$((room - ${#label} + 2))" ''
+
+    printf '  '
+    cli::paint 90 "$UI_SIDE"
+    printf ' %s%s' "$label" "$padding"
+    cli::paint "$style" "$state"
+    printf '\n'
 }
 
-cli::success() {
-    if (( $# == 1 )); then
-        cli::status '  *' "$1" ok '1;32'
-    else
-        cli::status '  *' "$1" "$2" '36'
-    fi
-}
+cli::finish() {
+    UI_BOX_OPEN=false
 
-cli::option() {
-    cli::paint '1;36' "  $1)"
-    printf '  %s\n' "$2"
-}
-
-cli::warn() {
-    cli::paint '1;33' '  ! warning:' >&2
-    printf ' %s\n' "$*" >&2
+    printf '  '
+    cli::paint 90 "$UI_BOTTOM"
+    cli::paint '1;32' ' done'
+    printf '%s\n' "${1:+  $1}"
 }
 
 cli::error() {
-    cli::paint '1;31' '  ! error:' >&2
-    printf ' %s\n' "$*" >&2
+    local message="$1"
+
+    if [[ "$UI_BOX_OPEN" == true ]]; then
+        UI_BOX_OPEN=false
+        printf '  %s ' "$UI_BOTTOM" >&2
+    else
+        printf '  ' >&2
+    fi
+
+    if [[ -t 2 && "$UI_COLOR" == true ]]; then
+        printf '\033[1;31merror\033[0m  %s\n' "$message" >&2
+    else
+        printf 'error  %s\n' "$message" >&2
+    fi
 }
 
 cli::die() {
+    screen::close
     cli::error "$*"
+
     exit 1
 }
 
+cli::stop_drawing() {
+    { kill "$UI_DRAWING" && wait "$UI_DRAWING"; } 2>/dev/null || true
+    printf '\r\033[K'
+}
+
+# The log of the command cli::run is running, or empty.
+UI_LOG=''
+
+cli::interrupted() {
+    cli::stop_drawing
+    cli::error 'Stopped.'
+
+    if [[ -n "$UI_LOG" ]]; then
+        rm -f -- "${UI_LOG:?}"
+    fi
+
+    exit 130
+}
+
+# Call a function ten times a second while a command runs.
+# The command stays in the foreground, because Ctrl+C does not reach background jobs.
+cli::draw_during() {
+    local draw="$1" rc=0
+    shift
+
+    (
+        while kill -0 $$ 2>/dev/null; do
+            "$draw"
+            sleep 0.1
+        done
+    ) &
+
+    UI_DRAWING=$!
+
+    trap cli::interrupted INT
+    "$@" || rc=$?
+    trap - INT
+
+    cli::stop_drawing
+
+    return "$rc"
+}
+
+cli::draw_running() {
+    local elapsed=$((SECONDS - started)) state
+
+    cli::next_word
+    state="$HEX"
+
+    if (( elapsed >= 3 )); then
+        state="${elapsed}s  $HEX"
+    fi
+
+    state="$(cli::step "$label" "$state" 32)"
+    printf '\r\033[K%s' "$state"
+}
+
+# The subshell keeps the log away from the Ctrl+C trap, which has to print to the terminal.
+cli::run_logged() {
+    ("$@") > "$UI_LOG" 2>&1 < /dev/null
+}
+
+# Run a noisy command behind one line. Show its output only if it fails.
+cli::run() {
+    local label="$1" rc=0 started=$SECONDS line
+    shift
+
+    UI_LOG="$(mktemp)" || return 1
+
+    if cli::terminal; then
+        cli::draw_during cli::draw_running cli::run_logged "$@" || rc=$?
+    else
+        cli::run_logged "$@" || rc=$?
+    fi
+
+    if (( rc == 0 )); then
+        cli::step "$label" ok
+    else
+        cli::step "$label" failed '1;31'
+
+        tail -n 20 "$UI_LOG" | while IFS= read -r line; do
+            printf '  %s   %s\n' "$UI_SIDE" "$line"
+        done
+    fi
+
+    rm -f -- "${UI_LOG:?}"
+    UI_LOG=''
+
+    return "$rc"
+}
+
+# Print one line of --status. The menu shows the same lines.
+cli::detail() {
+    printf '  %-8s %s\n' "$1" "$(cli::tidy "$2")"
+}
+
 cli::usage() {
-    local synopsis="$1" description="$2" index width=0 flag
+    local synopsis="$1" description="$2" index width=0
     shift 2
 
     local -a options=("$@" '-h, --help' 'show this help')
@@ -250,30 +281,9 @@ cli::usage() {
         fi
     done
 
-    cli::paint '1;35' 'Usage:'
-    printf ' %s\n\n%s\n\n' "$synopsis" "$description"
-
-    cli::paint '1' 'Options:'
-    printf '\n'
+    printf 'Usage: %s\n\n%s\n\n' "$synopsis" "$description"
 
     for (( index = 0; index < ${#options[@]}; index += 2 )); do
-        printf -v flag '  %-*s' "$width" "${options[index]}"
-        cli::paint '36' "$flag"
-        printf '  %s\n' "${options[index + 1]}"
+        printf '  %-*s  %s\n' "$width" "${options[index]}" "${options[index + 1]}"
     done
-}
-
-cli::summary() {
-    cli::paint '1;32' " :: $*"
-
-    if cli::terminal && [[ "$UI_EMBEDDED" == false ]]; then
-        cli::paint '90' "  ${SECONDS}s"
-    fi
-
-    printf '\n'
-}
-
-cli::outcome() {
-    cli::paint '1;33' " :: $1."
-    printf ' %s\n' "$2"
 }
