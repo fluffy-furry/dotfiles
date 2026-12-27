@@ -17,7 +17,7 @@ launcher::register() {
 }
 
 launcher::register configure_zsh 'Zsh history + completion'
-launcher::register install_starship 'Starship prompt'
+launcher::register install_starship 'Starship'
 launcher::register install_fonts 'Fonts'
 launcher::register install_pyenv 'pyenv'
 launcher::register fix_ida_pro_9_0 'IDA Pro 9.0 libraries'

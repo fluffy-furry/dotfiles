@@ -24,7 +24,7 @@ profile::is_personal() {
 }
 
 starship::usage() {
-    cli::usage './scripts/install_starship.sh [options]' 'Set up the Starship prompt in Zsh.' \
+    cli::usage './scripts/install_starship.sh [options]' 'Set up Starship in Zsh.' \
         '--flavor NAME' 'frappe (default), latte, macchiato or mocha' \
         '--keep-config' 'keep your current Starship config' \
         '--remove' 'remove what this script set up' \
@@ -144,7 +144,7 @@ starship::page() {
         fi
     fi
 
-    menu::confirm 'Starship prompt' "${fields[@]}"
+    menu::confirm 'Starship' "${fields[@]}"
 }
 
 starship::remove_page() {
@@ -332,7 +332,7 @@ main() {
         return
     fi
 
-    menu::wizard "$MODE" 'Starship prompt' \
+    menu::wizard "$MODE" 'Starship' \
         'Change flavor' starship::page 1 \
         Remove starship::remove_page 0
 
