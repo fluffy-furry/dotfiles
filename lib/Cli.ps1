@@ -1,271 +1,228 @@
-if (-not $Status) { [Console]::OutputEncoding = [Text.UTF8Encoding]::new($false) }
-$script:Clock = [Diagnostics.Stopwatch]::StartNew()
-# Oh My Posh Catppuccin: session blue, path pink, Git lavender. The two blends fill the five logo rows.
-$script:Styles = @{
-    Accent      = @('38;2;138;173;244', 'Blue')
-    AccentBlend = @('38;2;192;181;237', 'Blue')
-    Marker      = @('38;2;245;189;230', 'Magenta')
-    InfoBlend   = @('38;2;214;189;239', 'Magenta')
-    Info        = @('38;2;183;189;248', 'Cyan')
+# Plain output, shared by every script. Colors come from the terminal's own palette.
 
-    Red      = @('38;2;237;135;150', 'Red')
-    Peach    = @('38;2;245;169;127', 'DarkYellow')
-    Yellow   = @('38;2;238;212;159', 'Yellow')
-    Green    = @('38;2;166;218;149', 'Green')
-    Teal     = @('38;2;139;213;202', 'DarkCyan')
-    Sky      = @('38;2;145;215;227', 'Cyan')
-    Sapphire = @('38;2;125;196;228', 'Blue')
-    Mauve    = @('38;2;198;160;246', 'Magenta')
-    Dim      = @('38;2;110;115;141', 'DarkGray')
+$script:Escape = [char]27
+$script:LineWidth = 62
+
+$script:Colors = @{
+    Normal   = '32'
+    Bright   = '92'
+    Selected = '7;92'
 }
 
-$script:LabelColors = 'Accent', 'Green', 'Marker', 'Mauve', 'Sky', 'Yellow', 'Teal', 'Peach', 'Info'
-$script:FieldIndex = 0
-$script:ReviewRows = $null
-
-function Get-TerminalWidth {
-    param([switch]$StandardError)
-
-    $redirected = if ($StandardError) { [Console]::IsErrorRedirected } else { [Console]::IsOutputRedirected }
-    if ($redirected -or $env:TERM -eq 'dumb') {
-        return 0
+function Test-Terminal {
+    if ([Console]::IsOutputRedirected -or $env:TERM -eq 'dumb') {
+        return $false
     }
 
-    $width = [Console]::WindowWidth
-    if ($width -gt 0) {
-        return [Math]::Min(72, $width)
-    }
-
-    return 72
+    return $Host.UI.SupportsVirtualTerminal
 }
 
-function Write-Part {
-    param([string]$Text, [string]$Style, [switch]$StandardError, [IO.TextWriter]$Stream)
-
-    if (-not $Stream) {
-        $Stream = if ($StandardError) { [Console]::Error } else { [Console]::Out }
-    }
-    $disabled = $null -ne $env:NO_COLOR -or $env:DOTFILES_NO_COLOR
-
-    if (-not $Style -or $disabled -or (-not $env:DOTFILES_COLOR -and -not (Get-TerminalWidth -StandardError:$StandardError))) {
-        $stream.Write($Text)
-        return
+function Test-Color {
+    if ($null -ne $env:NO_COLOR -or $env:DOTFILES_NO_COLOR) {
+        return $false
     }
 
-    $colors = $script:Styles[$Style]
-    if ($env:DOTFILES_COLOR -or $Host.UI.SupportsVirtualTerminal) {
-        $esc = [char]27
-        $stream.Write("$esc[$($colors[0])m$Text$esc[0m")
-        return
-    }
-
-    $previous = [Console]::ForegroundColor
-    try {
-        [Console]::ForegroundColor = [ConsoleColor]$colors[1]
-        $stream.Write($Text)
-    } finally {
-        [Console]::ForegroundColor = $previous
-    }
+    return Test-Terminal
 }
 
-function Write-CliLine {
-    param(
-        [object[]]$Parts,
-        [switch]$StandardError,
-        [IO.TextWriter]$Stream,
-        [int]$Width = [int]::MaxValue,
-        [Collections.Generic.List[int]]$Lengths
-    )
+function Format-Color {
+    param([string]$Color, [string]$Text)
 
-    if ($null -ne $script:ReviewRows) {
-        for ($i = 0; $i -lt $Parts.Count; $i += 2) {
-            $Parts[$i] = [string]$Parts[$i] -replace '[\p{Cc}\p{Cf}]', '?'
-        }
-        $script:ReviewRows.Add($Parts)
-        return
-    }
-    if (-not $Stream) {
-        $Stream = if ($StandardError) { [Console]::Error } else { [Console]::Out }
+    if (-not $Text -or -not (Test-Color)) {
+        return $Text
     }
 
-    # Count printable text before applying color. Esc may need to erase it at a different width.
-    $length = 0
-    for ($i = 0; $i -lt $Parts.Count -and $length -lt $Width; $i += 2) {
-        $text = [string]$Parts[$i]
-        if ($text.Length -gt $Width - $length) {
-            $text = $text.Substring(0, $Width - $length)
-        }
-        Write-Part $text $Parts[$i + 1] -StandardError:$StandardError -Stream $Stream
-        $length += $text.Length
-    }
-    $Stream.WriteLine()
-    if ($null -ne $Lengths -and ($StandardError -or -not [Console]::IsOutputRedirected)) {
-        $Lengths.Add($length)
-    }
+    return "$Escape[$($Colors[$Color])m$Text$Escape[0m"
 }
 
-function Write-Logo {
-    param([Collections.IDictionary]$Facts)
+# Shorten paths in the home folder.
+function Format-Home {
+    param([string]$Text)
 
-    $width = Get-TerminalWidth
-    if ($width -lt 36) { return }
+    $separator = [IO.Path]::DirectorySeparatorChar
 
-    $lines = @(
-        '     _       _    __ _ _',
-        '  __| | ___ | |_ / _(_) | ___  ___',
-        ' / _` |/ _ \| __| |_| | |/ _ \/ __|',
-        '| (_| | (_) | |_|  _| | |  __/\__ \',
-        ' \__,_|\___/ \__|_| |_|_|\___||___/'
-    )
-    $gradient = 'Accent', 'AccentBlend', 'Marker', 'InfoBlend', 'Info'
-    $swatches = 'Red', 'Peach', 'Yellow', 'Green', 'Teal', 'Sky', 'Sapphire', 'Accent', 'Info', 'Mauve', 'Marker'
-    $keys = @($Facts.Keys)
-    $showFacts = $width -ge 68 -and $keys.Count -eq 4
-
-    for ($i = 0; $i -lt $lines.Count; $i++) {
-        Write-Part $lines[$i] $gradient[$i]
-
-        if ($showFacts) {
-            $gap = ' ' * (40 - $lines[$i].Length)
-            if ($i -lt $keys.Count) {
-                $key = $keys[$i]
-                Write-Part ($gap + "${key}:".PadRight(10)) $script:LabelColors[$i]
-                [Console]::Out.Write($Facts[$key])
-            } elseif ($null -eq $env:NO_COLOR -and -not $env:DOTFILES_NO_COLOR) {
-                [Console]::Out.Write($gap)
-                foreach ($color in $swatches) {
-                    Write-Part ([string]::new([char]0x2588, 2)) $color
-                }
-            }
-        }
-        [Console]::Out.WriteLine()
-    }
+    return $Text.Replace("$HOME$separator", "~$separator")
 }
 
-function Write-Section {
-    param([string]$Title, [string]$Style = 'Yellow')
+# Join a label and a value with dots, so the value ends at the right edge.
+function Format-Leader {
+    param([string]$Label, [string]$Value, [int]$Width)
 
-    $script:FieldIndex = 0
-    $width = Get-TerminalWidth
-    if ($width) { Write-CliLine @() }
+    $dots = [Math]::Max(3, $Width - $Label.Length - $Value.Length - 2)
 
-    $parts = @(' ::', 'Marker', " $Title", $Style)
-    $length = $width - $Title.Length - 6
-    if ($length -gt 2) {
-        $rule = [string]::new([char]0x2500, $length)
-        $parts += @(" $rule", 'Dim')
-    }
-    Write-CliLine $parts
+    return $Label + ' ' + ('.' * $dots) + ' ' + $Value
 }
 
-function Write-Field {
-    param([string]$Label, [string]$Value, [switch]$StandardError)
-
-    $width = Get-TerminalWidth -StandardError:$StandardError
-    $prefix = '  {0,-13} ' -f "${Label}:"
-    $color = $script:LabelColors[$script:FieldIndex % $script:LabelColors.Count]
-    $script:FieldIndex++
-
-    if ($width -and $prefix.Length + $Value.Length -ge $width) {
-        Write-CliLine @("  ${Label}:", $color) -StandardError:$StandardError
-        Write-CliLine @("    $Value", '') -StandardError:$StandardError
-    } else {
-        Write-CliLine @($prefix, $color, $Value, '') -StandardError:$StandardError
+function Get-LineWidth {
+    if (-not (Test-Terminal)) {
+        return $LineWidth
     }
+
+    # The spare column stops a full line from wrapping.
+    return [Math]::Max(1, [Math]::Min($LineWidth, [Console]::WindowWidth - 3))
 }
 
-function Write-Detail {
-    param([string]$Message, [switch]$StandardError)
+function Write-Line {
+    param([string]$Text, [string]$Color = 'Normal')
 
-    foreach ($line in ($Message -split '\r\n|\n|\r')) {
-        if ($line.Length) { $line = "    $line" }
-        Write-CliLine @($line, '') -StandardError:$StandardError
-    }
+    [Console]::Out.WriteLine((Format-Color $Color $Text))
 }
 
+function Write-Heading {
+    param([string]$Text)
+
+    Write-Line
+    Write-Line "  > $($Text.ToUpperInvariant())" Bright
+    Write-Line
+}
+
+# Show one step as "[NAME] ........ OK".
 function Write-Step {
-    param([string]$Message)
+    param([string]$Name, [string]$Result = 'ok')
 
-    Write-Part '  >' Accent
-    [Console]::Out.WriteLine(" $Message")
-}
+    $width = Get-LineWidth
+    $label = Format-Home $Name
 
-function Write-Status {
-    param([string]$Label, [string]$Result = 'ok', [string]$Style = 'Green', [string]$Prefix = '  *')
+    # Keep the end of a long path, since that part names the file.
+    $room = $width - $Result.Length - 7
 
-    Write-Part $Prefix $Style
-    [Console]::Out.Write(" $Label ")
-
-    $space = (Get-TerminalWidth) - $Prefix.Length - $Label.Length - $Result.Length - 7
-    if ($space -ge 2) {
-        Write-Part (('. ' * [Math]::Floor($space / 2)).PadRight($space)) Dim
+    if ($label.Length -gt $room -and $room -gt 3) {
+        $label = '...' + $label.Substring($label.Length - $room + 3)
     }
 
-    [Console]::Out.Write('[ ')
-    Write-Part $Result $Style
-    [Console]::Out.WriteLine(' ]')
+    $line = Format-Leader "[$label]".ToUpperInvariant() $Result.ToUpperInvariant() $width
+
+    Write-Line "  $line" Bright
 }
 
-function Write-Summary {
-    param([string]$Message)
+function Write-Note {
+    param([string]$Text)
 
-    Write-Part " :: $Message" Green
-    if (-not $script:Menu -and (Get-TerminalWidth)) {
-        Write-Part ('  {0}s' -f [Math]::Floor($script:Clock.Elapsed.TotalSeconds)) Dim
-    }
-    [Console]::Out.WriteLine()
-}
-
-function Write-Unchanged {
-    param([string]$Message)
-
-    if ($script:Menu) {
-        $script:Menu.Status = 'unchanged'
-    }
-
-    Write-Part ' :: Unchanged.' Yellow
-    [Console]::Out.WriteLine(" $Message")
-}
-
-function Write-Caution {
-    param([string]$Message)
-
-    Write-CliLine @('  ! warning:', 'Yellow', " $Message", '') -StandardError
+    Write-Line "  $((Format-Home $Text).ToUpperInvariant())"
 }
 
 function Write-Failure {
-    param([string]$Message)
+    param([string]$Text)
 
-    Write-Part '  ! error:' Red -StandardError
-    [Console]::Error.WriteLine(" $Message")
+    $label = Format-Color Selected ' ERROR '
+    $message = Format-Color Bright (Format-Home $Text).ToUpperInvariant()
+
+    [Console]::Error.WriteLine("  $label $message")
+}
+
+# Redraw the current line. It stays unfinished until Write-Step replaces it.
+function Write-Progressing {
+    param([string]$Text)
+
+    [Console]::Out.Write("`r$Escape[K" + (Format-Color Bright $Text))
+}
+
+function Clear-Progress {
+    if (Test-Terminal) {
+        [Console]::Out.Write("`r$Escape[K")
+    }
+}
+
+# Print the end of a log without the blank lines and progress bars.
+function Write-LogTail {
+    param([string[]]$Paths)
+
+    $lines = foreach ($path in $Paths) {
+        [IO.File]::ReadAllText($path) -split '[\r\n]+' | Where-Object { $_ -match '\w{3}' }
+    }
+
+    $lines | Select-Object -Last 12 | ForEach-Object { Write-Line "    $($_.Trim())" }
+}
+
+# Run a noisy program behind one line. Show its output only if it fails.
+function Invoke-Program {
+    param(
+        [string]$Name,
+        [string]$Path,
+        [string[]]$Arguments,
+        [int[]]$SuccessCodes = @(0),
+        [switch]$Silent
+    )
+
+    # Start-Process joins the arguments without quoting them.
+    $quoted = $Arguments | ForEach-Object { if ($_ -match '\s') { "`"$_`"" } else { $_ } }
+
+    $output = [IO.Path]::GetTempFileName()
+    $errors = [IO.Path]::GetTempFileName()
+    $process = $null
+
+    try {
+        $process = Start-Process -FilePath $Path -ArgumentList $quoted -NoNewWindow -PassThru `
+            -RedirectStandardOutput $output -RedirectStandardError $errors
+
+        # Windows PowerShell only keeps the exit code if the handle was opened in time.
+        $null = $process.Handle
+
+        Wait-Program $Name $process
+
+        if ($process.ExitCode -in $SuccessCodes) {
+            if (-not $Silent) {
+                Write-Step $Name
+            }
+
+            return
+        }
+
+        Write-Step $Name 'failed'
+        Write-LogTail $output, $errors
+
+        throw "$Name failed with code $($process.ExitCode)."
+    } finally {
+        if ($process -and -not $process.HasExited) {
+            $process.Kill()
+            $process.WaitForExit()
+        }
+
+        [IO.File]::Delete($output)
+        [IO.File]::Delete($errors)
+    }
+}
+
+function Wait-Program {
+    param([string]$Name, $Process)
+
+    $frames = '|', '/', '-', '\'
+    $frame = 0
+    $timer = [Diagnostics.Stopwatch]::StartNew()
+    $label = "[$Name]".ToUpperInvariant()
+
+    while (-not $Process.WaitForExit(100)) {
+        if (-not (Test-Terminal)) {
+            continue
+        }
+
+        $state = $frames[$frame % 4]
+        $frame++
+
+        if ($timer.Elapsed.TotalSeconds -ge 3) {
+            $state = "$([int]$timer.Elapsed.TotalSeconds)S $state"
+        }
+
+        Write-Progressing "  $(Format-Leader $label $state (Get-LineWidth))"
+    }
+
+    # The version without a time limit also waits for the last output.
+    $Process.WaitForExit()
+    Clear-Progress
 }
 
 function Write-Usage {
-    param([string]$Synopsis, [string]$Description, [System.Collections.IDictionary]$Options)
+    param([string]$Command, [string]$Description, [Collections.IDictionary]$Options)
 
-    $width = 0
+    $Options['-Help'] = 'show this help'
+    $width = ($Options.Keys | Measure-Object -Property Length -Maximum).Maximum
+
+    "Usage: $Command"
+    ''
+    $Description
+    ''
+
     foreach ($option in $Options.Keys) {
-        $width = [Math]::Max($width, $option.Length)
-    }
-
-    Write-Part 'Usage:' Marker
-    [Console]::Out.WriteLine(" $Synopsis`n`n$Description`n")
-    Write-Part 'Options:' Sky
-    [Console]::Out.WriteLine()
-
-    $index = 0
-    foreach ($option in $Options.Keys) {
-        $color = $script:LabelColors[$index % $script:LabelColors.Count]
-        Write-Part "  $($option.PadRight($width))" $color
-        [Console]::Out.WriteLine("  $($Options[$option])")
-        $index++
-    }
-}
-
-function Assert-PromptTerminal {
-    param([string]$Hint)
-
-    if ([Console]::IsInputRedirected -or [Console]::IsErrorRedirected -or -not [Environment]::UserInteractive) {
-        throw "Interactive prompts need terminal input and error output. $Hint"
+        "  $($option.PadRight($width))  $($Options[$option])"
     }
 }

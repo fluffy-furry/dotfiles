@@ -1,214 +1,223 @@
-$sfRelease = 'https://github.com/fluffy-flufff/SF-Mono-Nerd-Font/releases/download/v18.0d1e1-3.5.1'
-$nerdRelease = 'https://github.com/ryanoasis/nerd-fonts/releases/download/v3.5.1'
+# The fonts on offer, and how to unpack and check them.
 
-$script:FontCatalog = [ordered]@{
-    'sf-mono' = @{
-        Label = 'SF Mono Nerd Font'
-        Face = 'SF Mono Nerd Font'
-        Uri = "$sfRelease/SFMonoNerdFont.tar.xz"
-        Sha256 = '8ac7af44827ff758571518dc883b1b58809079f2f54d14956ea6f43a8018a050'
-        Pattern = 'SFMonoNerdFont-*.otf'
-        Styles = 12
-    }
+. (Join-Path $PSScriptRoot 'Packages.ps1')
+. (Join-Path $PSScriptRoot 'Download.ps1')
 
-    'sf-mono-terminal' = @{
-        Label = 'SF Mono Terminal Nerd Font'
-        Face = 'SF Mono Terminal Nerd Font'
-        Uri = "$sfRelease/SFMonoTerminalNerdFont.tar.xz"
-        Sha256 = '6ece67c2c097843ec196547c420093b6ba8cd62acd75c293a23cf8a4dae8eeb6'
-        Pattern = 'SFMonoTerminalNerdFont-*.ttf'
-        Styles = 12
-    }
+$sfMono = 'https://github.com/fluffy-flufff/SF-Mono-Nerd-Font/releases/download/v18.0d1e1-3.5.1'
+$nerdFonts = 'https://github.com/ryanoasis/nerd-fonts/releases/download/v3.5.1'
 
+$weights = 'Regular', 'Italic', 'Bold', 'BoldItalic', 'Light', 'LightItalic', 'SemiBold', 'SemiBoldItalic'
+$heavy = 'Medium', 'MediumItalic', 'Heavy', 'HeavyItalic'
+
+# Face is the name Windows Terminal knows the font by.
+$script:Fonts = [ordered]@{
     'jetbrains-mono' = @{
-        Label = 'JetBrains Mono Nerd Font'
+        Name = 'JetBrains Mono'
         Face = 'JetBrainsMono Nerd Font'
-        Uri = "$nerdRelease/JetBrainsMono.tar.xz"
+        Url = "$nerdFonts/JetBrainsMono.tar.xz"
         Sha256 = '04d5e8f903693f9dd13e16f867e994834e681eb3c72c0d337a770dcda09010cf'
-        Pattern = 'JetBrainsMonoNerdFont-*.ttf'
-        Styles = 16
+        File = 'JetBrainsMonoNerdFont-{0}.ttf'
+        Styles = $weights + @(
+            'Medium', 'MediumItalic', 'ExtraBold', 'ExtraBoldItalic'
+            'ExtraLight', 'ExtraLightItalic', 'Thin', 'ThinItalic'
+        )
     }
 
     'cascadia-mono' = @{
-        Label = 'Cascadia Mono Nerd Font'
+        Name = 'Cascadia Mono'
         Face = 'CaskaydiaMono Nerd Font Mono'
-        Uri = "$nerdRelease/CascadiaMono.tar.xz"
+        Url = "$nerdFonts/CascadiaMono.tar.xz"
         Sha256 = 'e4fe0248bbe2558e907d26b55ed287403972f946239a4ea3f7a8afd3365ad6ba'
-        Pattern = 'CaskaydiaMonoNerdFontMono-*.ttf'
-        Styles = 12
+        File = 'CaskaydiaMonoNerdFontMono-{0}.ttf'
+        Styles = $weights + @('ExtraLight', 'ExtraLightItalic', 'SemiLight', 'SemiLightItalic')
+    }
+
+    'sf-mono' = @{
+        Name = 'SF Mono'
+        Face = 'SF Mono Nerd Font'
+        Url = "$sfMono/SFMonoNerdFont.tar.xz"
+        Sha256 = '8ac7af44827ff758571518dc883b1b58809079f2f54d14956ea6f43a8018a050'
+        File = 'SFMonoNerdFont-{0}.otf'
+        Styles = $weights + $heavy
+    }
+
+    'sf-mono-terminal' = @{
+        Name = 'SF Mono Terminal'
+        Face = 'SF Mono Terminal Nerd Font'
+        Url = "$sfMono/SFMonoTerminalNerdFont.tar.xz"
+        Sha256 = '6ece67c2c097843ec196547c420093b6ba8cd62acd75c293a23cf8a4dae8eeb6'
+        File = 'SFMonoTerminalNerdFont-{0}.ttf'
+        Styles = $weights + $heavy
     }
 }
 
-function Get-FontFileNames {
+function Get-FontFiles {
     param([string]$Id)
 
-    $styles = @('Regular', 'Italic', 'Bold', 'BoldItalic', 'Light', 'LightItalic', 'SemiBold', 'SemiBoldItalic')
-    switch ($Id) {
-        'jetbrains-mono' { $styles += 'Medium', 'MediumItalic', 'ExtraBold', 'ExtraBoldItalic', 'ExtraLight', 'ExtraLightItalic', 'Thin', 'ThinItalic' }
-        'cascadia-mono' { $styles += 'ExtraLight', 'ExtraLightItalic', 'SemiLight', 'SemiLightItalic' }
-        default { $styles += 'Medium', 'MediumItalic', 'Heavy', 'HeavyItalic' }
+    foreach ($style in $Fonts[$Id].Styles) {
+        $Fonts[$Id].File -f $style
     }
-    foreach ($style in $styles) { $FontCatalog[$Id].Pattern.Replace('*', $style) }
 }
 
-function Resolve-FontSelection {
-    param([string[]]$Font)
+# Turn "-Font a,b" or "-Font all" into a list of IDs.
+function Resolve-FontIds {
+    param([string[]]$Names)
 
-    $names = @(($Font -split '[,;]') | ForEach-Object { $_.Trim().ToLowerInvariant() } | Select-Object -Unique)
-    if ($names.Count -eq 1 -and $names[0] -eq 'all') {
-        return $FontCatalog.Keys
+    $ids = @($Names -split '[,;\s]+' | Where-Object { $_ } | ForEach-Object { $_.ToLowerInvariant() } | Select-Object -Unique)
+
+    if ($ids -contains 'all') {
+        return @($Fonts.Keys)
     }
 
-    if (-not $names.Count -or @($names | Where-Object { -not $FontCatalog.Contains($_) }).Count) {
-        throw "Unknown font selection '$($Font -join ', ')'. Use -List for font IDs or -Font all."
+    foreach ($id in $ids) {
+        if (-not $Fonts.Contains($id)) {
+            throw "Unknown font: $id. See -List."
+        }
     }
-    return $names
+
+    return $ids
 }
 
-function New-FontMenu {
-    param($Inventory, [switch]$Remove)
+# The archives use XZ. Windows has its own tar, but older versions of it cannot read them.
+function Find-Unpacker {
+    $tar = Join-Path $env:WINDIR 'System32/tar.exe'
 
-    $choices = [ordered]@{}
-    foreach ($id in $FontCatalog.Keys) {
-        if (-not $Remove -or $Inventory.Families[$id].Eligible) { $choices[$id] = $FontCatalog[$id].Label }
-    }
-    $title = if ($Remove) { 'Remove Nerd Fonts' } else { 'Nerd Fonts' }
-    $families = New-MenuPage -Name Fonts -Title $title -Choices $choices -Multiple
-    foreach ($item in $families.Items) {
-        $stats = $Inventory.Families[$item.Name]
-        $item.Detail = if ($Remove) { "$($stats.Removable) removable" } else { "$($stats.Count)/$($FontCatalog[$item.Name].Styles) styles" }
-        if ($Remove -and $stats.Faces) { $item.Detail += ' + face' }
-        if ($stats.Protected) { $item.Detail += "  $($stats.Protected) protected" }
-    }
-    if ($Remove) { return $families }
-
-    $terminal = New-MenuPage -Name Terminal -Title 'Windows Terminal font'
-
-    $terminal.Refresh = {
-        param($page, $answers)
-
-        # Keep the face by ID when the list shrinks. Never silently select a different face.
-        $previous = if ($page.Items.Count) { $page.Items[$page.Index].Name }
-        $page.Items = @(
-            @{ Name = 'leave'; Title = 'Leave settings alone' }
-            foreach ($id in $answers.Fonts) {
-                @{ Name = $id; Title = $FontCatalog[$id].Face }
-            }
-        )
-        $page.Index = [Math]::Max(0, [array]::IndexOf($page.Items.Name, $previous))
+    if ([IO.File]::Exists($tar) -and "$(& $tar --version)" -match 'liblzma') {
+        return @{ Tool = 'tar'; Path = $tar }
     }
 
-    return $families, $terminal
+    foreach ($path in @(
+        "$env:ProgramFiles\7-Zip\7z.exe"
+        (Get-Command 7z.exe -CommandType Application -ErrorAction SilentlyContinue).Source
+    )) {
+        if ($path -and [IO.File]::Exists($path)) {
+            return @{ Tool = '7-Zip'; Path = $path }
+        }
+    }
 }
 
 function Expand-FontArchive {
-    param([string]$Archive, [string]$Destination, [string]$Pattern)
+    param([hashtable]$Unpacker, [string]$Name, [string]$Archive, [string]$Folder, [string]$Pattern)
 
-    # Windows tar is bsdtar and detects XZ by its header. Some older builds lack the decoder.
-    $candidates = Get-Command tar.exe -CommandType Application -ErrorAction SilentlyContinue
-    foreach ($tar in $candidates) {
-        try {
-            Invoke-CheckedCommand $tar.Source @('-xf', $Archive, '-C', $Destination, $Pattern) | Out-Null
-            return
-        } catch {
-            Write-Verbose "Cannot extract with $($tar.Source): $($_.Exception.Message)"
-        }
+    if ($Unpacker.Tool -eq 'tar') {
+        Invoke-Program $Name $Unpacker.Path @('-xf', $Archive, '-C', $Folder, "*$Pattern") -Silent
+
+        return
     }
 
-    $sevenZip = Get-Command 7z.exe -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
-    $exe = if ($sevenZip) { $sevenZip.Source } else { Join-Path $env:ProgramFiles '7-Zip\7z.exe' }
-    if (-not [IO.File]::Exists($exe)) {
-        throw 'Cannot extract .tar.xz. Use Windows tar.exe with XZ support or install 7-Zip and retry.'
-    }
+    # 7-Zip takes two passes: first the XZ layer, then the tar inside it.
+    $inner = $Archive -replace '\.xz$', ''
 
-    $folder = [IO.Path]::GetDirectoryName($Archive)
-    $inner = Join-Path $folder ([IO.Path]::GetFileNameWithoutExtension($Archive))
-    Invoke-CheckedCommand $exe @('e', '-y', "-o$folder", $Archive) | Out-Null
-    # SF Mono stores its faces under ./ rather than at the root as seen by 7-Zip.
-    Invoke-CheckedCommand $exe @('e', '-r', '-y', "-o$Destination", $inner, $Pattern) | Out-Null
+    Invoke-Program $Name $Unpacker.Path @('e', '-y', "-o$(Split-Path $Archive)", $Archive) -Silent
+    Invoke-Program $Name $Unpacker.Path @('e', '-y', '-r', "-o$Folder", $inner, $Pattern) -Silent
 }
 
-function Read-FontUInt16 {
+function Read-BigEndian {
+    param([IO.BinaryReader]$Reader, [int]$Bytes)
+
+    $value = 0
+
+    for ($i = 0; $i -lt $Bytes; $i++) {
+        $value = $value * 256 + $Reader.ReadByte()
+    }
+
+    return $value
+}
+
+# Find where the "name" table starts in a TrueType or OpenType file.
+function Find-NameTable {
     param([IO.BinaryReader]$Reader)
 
-    return 256 * $Reader.ReadByte() + $Reader.ReadByte()
+    $Reader.BaseStream.Position = 4
+    $tables = Read-BigEndian $Reader 2
+
+    for ($i = 0; $i -lt $tables; $i++) {
+        $Reader.BaseStream.Position = 12 + 16 * $i
+        $tag = [Text.Encoding]::ASCII.GetString($Reader.ReadBytes(4))
+
+        # Skip the checksum.
+        $Reader.BaseStream.Position += 4
+
+        if ($tag -eq 'name') {
+            return Read-BigEndian $Reader 4
+        }
+    }
+
+    throw 'This font has no name table.'
 }
 
-function Read-FontNameTable {
+# Read the full name and the family of a font file.
+function Read-FontName {
     param([string]$Path)
 
-    # Both OpenType and TrueType have a big-endian sfnt table directory. Windows uses
-    # the full name (ID 4) for registration and the typographic family (ID 16) in Terminal.
+    $fullName = 4
+    $family = 16
+    $names = @{}
     $reader = [IO.BinaryReader]::new([IO.File]::OpenRead($Path))
+
     try {
-        $reader.BaseStream.Position = 4
-        $tables = Read-FontUInt16 $reader
-        $offset = 0
-        for ($i = 0; $i -lt $tables; $i++) {
-            $reader.BaseStream.Position = 12 + 16 * $i
-            if ([Text.Encoding]::ASCII.GetString($reader.ReadBytes(4)) -eq 'name') {
-                $reader.BaseStream.Position += 4
-                $offset = [Net.IPAddress]::NetworkToHostOrder($reader.ReadInt32())
-                break
+        $table = Find-NameTable $reader
+
+        # Skip the version.
+        $reader.BaseStream.Position = $table + 2
+        $count = Read-BigEndian $reader 2
+        $strings = $table + (Read-BigEndian $reader 2)
+
+        for ($i = 0; $i -lt $count; $i++) {
+            $reader.BaseStream.Position = $table + 6 + 12 * $i
+
+            $platform = Read-BigEndian $reader 2
+            $null = Read-BigEndian $reader 2
+            $language = Read-BigEndian $reader 2
+            $id = Read-BigEndian $reader 2
+            $length = Read-BigEndian $reader 2
+            $offset = Read-BigEndian $reader 2
+
+            # Only the US English names made for Windows.
+            if ($platform -eq 3 -and $language -eq 0x0409 -and $id -in $fullName, $family) {
+                $reader.BaseStream.Position = $strings + $offset
+                $names[$id] = [Text.Encoding]::BigEndianUnicode.GetString($reader.ReadBytes($length))
             }
         }
-        if (-not $offset) { throw "No name table in $Path." }
-
-        $reader.BaseStream.Position = $offset + 2
-        $records = Read-FontUInt16 $reader
-        $strings = $offset + (Read-FontUInt16 $reader)
-        $names = @{}
-
-        for ($i = 0; $i -lt $records; $i++) {
-            $reader.BaseStream.Position = $offset + 6 + 12 * $i
-            if ((Read-FontUInt16 $reader) -ne 3) { continue }
-            $reader.BaseStream.Position += 2
-            if ((Read-FontUInt16 $reader) -ne 0x0409) { continue }
-
-            $id = Read-FontUInt16 $reader
-            if ($id -notin 4, 16) { continue }
-            $length = Read-FontUInt16 $reader
-            $reader.BaseStream.Position = $strings + (Read-FontUInt16 $reader)
-            $names[$id] = [Text.Encoding]::BigEndianUnicode.GetString($reader.ReadBytes($length))
-        }
-
-        return @{ FullName = $names[4]; Family = $names[16] }
     } finally {
         $reader.Dispose()
     }
+
+    return @{ FullName = $names[$fullName]; Family = $names[$family] }
 }
 
-function Get-FontFile {
-    param([string]$Id, [string]$Work)
+# Download, unpack and check one font. Returns its files and the names Windows lists them under.
+function Get-FontPackage {
+    param([string]$Id, [hashtable]$Unpacker, [string]$Work)
 
-    $family = $FontCatalog[$Id]
-    $download = [IO.Directory]::CreateDirectory((Join-Path $Work "$Id-download"))
-    $stage = [IO.Directory]::CreateDirectory((Join-Path $Work "$Id-stage"))
-    $archive = Join-Path $download.FullName ([IO.Path]::GetFileName($family.Uri))
+    $font = $Fonts[$Id]
+    $folder = Join-Path $Work $Id
+    $archive = Join-Path $Work "$Id.tar.xz"
 
-    Write-Step "Fetching $($family.Label)"
-    $ProgressPreference = 'SilentlyContinue'
-    Save-RemoteFile $family.Uri $archive -Timeout 180
-    if ((Get-FileHash -LiteralPath $archive -Algorithm SHA256).Hash -ne $family.Sha256) {
-        throw "SHA-256 mismatch for $($family.Label). The archive was not extracted."
+    $null = [IO.Directory]::CreateDirectory($folder)
+    Save-Download $font.Url $archive $font.Name
+
+    if ((Get-Hash ([IO.File]::ReadAllBytes($archive))) -ne $font.Sha256) {
+        throw "$($font.Name) checksum mismatch."
     }
 
-    Expand-FontArchive -Archive $archive -Destination $stage.FullName -Pattern $family.Pattern
-    $files = @($stage.GetFiles($family.Pattern))
-    if ($files.Count -ne $family.Styles -or -not ($files.Name -match '-Regular\.')) {
-        throw "Incomplete set of fonts for $($family.Label)."
-    }
+    Expand-FontArchive $Unpacker $font.Name $archive $folder ($font.File -f '*')
 
-    $seen = @{}
-    foreach ($file in $files) {
-        $names = Read-FontNameTable $file.FullName
-        if ($names.Family -cne $family.Face -or -not $names.FullName -or $seen.ContainsKey($names.FullName)) {
-            throw "Unexpected font family or duplicate style in $($file.Name)."
+    foreach ($file in Get-FontFiles $Id) {
+        $source = Join-Path $folder $file
+
+        if (-not [IO.File]::Exists($source)) {
+            throw "$file is missing from the download."
         }
-        $seen[$names.FullName] = $true
-        $format = if ($file.Extension -eq '.otf') { 'OpenType' } else { 'TrueType' }
-        @{ Source = $file.FullName; Name = "$($names.FullName) ($format)" }
-    }
 
-    Write-Status $family.Face "$($files.Count) styles" Info
+        $name = Read-FontName $source
+
+        if ($name.Family -cne $font.Face) {
+            throw "$file is not $($font.Face)."
+        }
+
+        $format = if ($file.EndsWith('.otf')) { 'OpenType' } else { 'TrueType' }
+
+        @{ File = $file; Source = $source; Name = "$($name.FullName) ($format)" }
+    }
 }

@@ -1,7 +1,8 @@
 #Requires -Version 5.1
 [CmdletBinding()]
 param(
-    [string[]]$Flavor,
+    [ValidateSet('frappe', 'latte', 'macchiato', 'mocha', 'all')]
+    [string]$Flavor = 'frappe',
     [string]$SettingsPath,
     [switch]$Status,
     [switch]$Remove,
@@ -11,149 +12,223 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
+
 . (Join-Path $PSScriptRoot '../lib/Setup.ps1')
+. (Join-Path $PSScriptRoot '../lib/Settings.ps1')
+. (Join-Path $PSScriptRoot '../lib/Download.ps1')
 
-function Get-PresetStatus {
-    param($Document, [object[]]$Owned)
+$options = $PSBoundParameters
+$presetUrl = 'https://raw.githubusercontent.com/catppuccin/windows-terminal/main'
 
-    $complete = $partial = $protected = 0
-    $details = foreach ($name in $PresetNames.Keys) {
-        $present = 0
-        foreach ($property in 'themes', 'schemes') {
-            $label = $PresetNames[$name]
-            $known = @($Document.Fields | Where-Object { $_.Group -eq $name -and $_.Path -eq $property })
-            if ($Document.Root[$property] | Where-Object {
-                $_.name -and ($_.name -in $known.Name -or $_.name -match "^Catppuccin ($label|$name)( Theme)?$")
-            }) { $present++ }
-        }
-        if ($present -eq 2) { $complete++ } elseif ($present) { $partial++ }
-        $managed = @($Owned | Where-Object { $_.Group -eq $name }).Count
-        $protected += $present - $managed
-        '  {0,-13} {1}/2 entries, {2} removable' -f $PresetNames[$name], $present, $managed
-    }
-    $summary = "$complete/4 installed"
-    if ($partial) { $summary += ", $partial partial" }
-    if ($protected) { $summary += ", $protected protected" }
-    $summary
-    "  Settings: $($Document.Target.Path)"
-    $details
+function Show-Usage {
+    Write-Usage '.\scripts\Install-CatppuccinWindowsTerminal.ps1 [options]' 'Use Catppuccin colors in Windows Terminal.' ([ordered]@{
+        '-Flavor NAME' = 'frappe (default), latte, macchiato or mocha'
+        '-Flavor all' = 'add all four and keep the current colors'
+        '-SettingsPath FILE' = 'edit this settings.json instead of the default ones'
+        '-Remove' = 'remove what this script set up'
+        '-Yes' = 'do not ask'
+        '-Status' = 'check the current colors'
+    })
 }
 
-try {
-    if ($Help) {
-        Write-Usage '.\scripts\Install-CatppuccinWindowsTerminal.ps1 [options]' 'Manage Catppuccin presets in Windows Terminal.' ([ordered]@{
-            '-Flavor <names>' = 'Comma-separated frappe, latte, macchiato, mocha, or all.'
-            '-SettingsPath <path>' = 'Use a specific Windows Terminal settings file.'
-            '-Status' = 'Check themes and color schemes without changing them.'
-            '-Remove' = 'Remove only unchanged entries added by this setup.'
-            '-Yes' = 'Skip confirmation. With -Remove, default to all managed presets.'
-            '-Help' = 'Show this help.'
-        })
-        Write-Detail 'Use Space to check presets, Enter to continue and Esc to go back.'
-        Write-Detail 'Without a terminal, pass -Flavor and -Yes to install presets.'
+function Show-Status {
+    if (-not $terminals.Count) {
+        'Not found'
+
         return
     }
 
-    $SettingsPath = Resolve-TerminalSettingsPath $SettingsPath -Optional
-    if (-not $SettingsPath -or -not (Test-Path -LiteralPath $SettingsPath)) {
-        if ($Status) { 'Settings not found'; return }
-        if ($Remove) { Write-Unchanged 'No managed Terminal presets to remove.'; return }
-        throw 'Open Windows Terminal once or specify an existing -SettingsPath.'
-    }
-    try {
-        $document = Open-SettingsDocument $SettingsPath
-        $owned = @(Get-ManagedFields $document Terminal)
-    } catch {
-        if (-not $Status) { throw }
-        'Protected Terminal settings'
-        "  $_"
-        return
-    }
-    if ($Status) { Get-PresetStatus $document $owned; return }
+    $root = $terminals[0].Root
+    $current = [string]$root.profiles.defaults.colorScheme
+    $added = @($root.schemes | Where-Object { $_.name -like 'Catppuccin *' })
+    $name = $Flavors.Keys | Where-Object { $current -eq "Catppuccin $_" }
 
-    $available = [ordered]@{}
-    foreach ($name in $PresetNames.Keys) {
-        if ($name -in $owned.Group) { $available[$name] = $PresetNames[$name] }
-    }
-    if ($Remove -and -not $available.Count) { Write-Unchanged 'No managed Terminal presets to remove.'; return }
-    $picker = $null
-    if ($Menu -or (-not $Yes -and -not $PSBoundParameters.ContainsKey('Flavor'))) {
-        $add = New-MenuPage Presets 'Catppuccin presets' $PresetNames -Multiple
-        $undo = New-MenuPage Presets 'Remove Catppuccin presets' $available -Multiple
-        foreach ($item in $undo.Items) {
-            $count = @($owned | Where-Object { $_.Group -eq $item.Name }).Count
-            $item.Detail = "$count/2 removable"
-        }
-        $picker = New-SetupPicker 'Windows Terminal' $add $undo -CanRemove:($owned.Count -gt 0) -Remove:$Remove `
-            -InstallTitle 'Add Catppuccin presets' -RemoveTitle 'Remove Catppuccin presets'
+    if ($name) {
+        $Flavors[$name]
+    } elseif ($added.Count) {
+        'Installed, not in use'
     } else {
-        if ($Remove -and -not $PSBoundParameters.ContainsKey('Flavor')) { $Flavor = 'all' }
-        $selected = @(($Flavor -split '[,;]') | ForEach-Object { $_.Trim().ToLowerInvariant() } | Select-Object -Unique)
-        if ($selected.Count -eq 1 -and $selected[0] -eq 'all') {
-            $selected = @($PresetNames.Keys)
-        } elseif (-not $selected.Count -or @($selected | Where-Object { -not $PresetNames.Contains($_) }).Count) {
-            throw 'Use -Flavor with frappe, latte, macchiato, mocha, or all.'
-        }
+        'Not installed'
     }
 
-    do {
-        if ($picker) {
-            if (-not (Read-SetupMenu $picker)) { return }
-            $Remove = $picker.Removing
-            $selected = $picker.Answers.Presets
-        }
-        if ($Remove) {
-            $fields = @($owned | Where-Object { $_.Group -in $selected })
-            if (-not $fields.Count) { Write-Unchanged 'No matching managed presets.'; return }
-        }
-        Start-Review
-        Write-Field 'Settings' $SettingsPath
-        if ($Remove) {
-            foreach ($field in $fields) { Write-Field $field.Path $field.Name }
-            Write-Field 'Keep' 'Existing and edited entries, other Terminal settings'
-        } else {
-            $labels = $selected | ForEach-Object { $PresetNames[$_] }
-            Write-Field 'Presets' ($labels -join ', ')
-            Write-Field 'Action' 'Add missing presets; keep active scheme'
-        }
-        $confirmed = Confirm-SettingsChange 'Terminal presets' -Remove:$Remove -Yes:$Yes -Navigation $picker
-    } while ($picker.Status -eq 'edit')
-    if (-not $confirmed) { return }
+    foreach ($settings in $terminals) {
+        "  $($settings.Path)"
+    }
+}
 
-    Assert-Targets $document.Target
-    if ($Remove) {
-        Remove-ManagedFields $document $fields
-        Invoke-ChangeSet $document.Target { Save-SettingsDocument $document } -Removing
-        Write-Summary "Removed $($fields.Count) managed Terminal entries"
-        return
+function New-FlavorPage {
+    $choices = [ordered]@{}
+
+    foreach ($name in $Flavors.Keys) {
+        $choices[$name] = $Flavors[$name]
     }
 
-    $baseUrl = 'https://raw.githubusercontent.com/catppuccin/windows-terminal/refs/heads/main'
-    $addedCount = 0
-    foreach ($name in $selected) {
-        Write-Step "Fetching Catppuccin $($PresetNames[$name])"
-        $resources = [ordered]@{ themes = "${name}Theme.json"; schemes = "$name.json" }
-        foreach ($property in $resources.Keys) {
-            $file = $resources[$property]
-            $item = Get-RemoteSettings "$baseUrl/$file"
-            if ([string]::IsNullOrWhiteSpace($item.name)) { throw "Downloaded $file has no name." }
-            if (Add-TerminalPreset $document $name $property $item) {
-                $addedCount++
-                Write-Status "$($item.name) $property" 'ready' Accent
-            } else {
-                Write-Status "$($item.name) $property" 'present' Info
+    $choices.all = 'Add all, keep current colors'
+
+    return New-Page Flavor 'Catppuccin flavor' $choices
+}
+
+function Get-InstallFields {
+    param([hashtable]$Answers)
+
+    if ($Answers.Flavor -eq 'all') {
+        foreach ($title in $Flavors.Values) {
+            New-Field Add $title
+        }
+    } else {
+        New-Field Colors $Flavors[$Answers.Flavor]
+    }
+
+    foreach ($settings in $terminals) {
+        New-Field Edit $settings.Name
+    }
+}
+
+function Get-RemoveFields {
+    foreach ($settings in $terminals) {
+        $fields = @(Get-ManagedFields $settings Terminal)
+
+        if (-not $fields.Count) {
+            continue
+        }
+
+        New-Field Edit $settings.Name
+
+        foreach ($name in $fields | Where-Object { $_.Name } | ForEach-Object { $_.Name } | Select-Object -Unique) {
+            New-Field Delete $name
+        }
+
+        if ($fields | Where-Object { -not $_.Name }) {
+            New-Field Restore 'Previous colors'
+        }
+    }
+}
+
+# Switch the defaults, the window theme, and any profile with colors of its own.
+function Set-TerminalColors {
+    param([hashtable]$Settings, [string]$Scheme, [string]$Theme)
+
+    Set-ManagedField $Settings Terminal 'profiles/defaults/colorScheme' $Scheme
+    Set-ManagedField $Settings Terminal 'theme' $Theme
+
+    foreach ($entry in $Settings.Root.profiles.list) {
+        if ($entry.colorScheme) {
+            Set-ManagedField $Settings Terminal 'colorScheme' $Scheme -Row (Get-TerminalRow $entry)
+        }
+    }
+}
+
+function Read-Preset {
+    param([string]$File)
+
+    $bytes = Read-Download "$presetUrl/$File"
+    $preset = ConvertFrom-JsonText ([Text.Encoding]::UTF8.GetString($bytes))
+
+    if (-not $preset.name) {
+        throw "$File has no name."
+    }
+
+    return $preset
+}
+
+function Install-Presets {
+    param([string]$Choice)
+
+    $names = if ($Choice -eq 'all') { $Flavors.Keys } else { $Choice }
+
+    foreach ($name in $names) {
+        $scheme = Read-Preset "$name.json"
+        $theme = Read-Preset "${name}Theme.json"
+
+        foreach ($settings in $terminals) {
+            Add-ManagedItem $settings Terminal 'schemes' $scheme
+            Add-ManagedItem $settings Terminal 'themes' $theme
+
+            if ($Choice -ne 'all') {
+                Set-TerminalColors $settings $scheme.name $theme.name
             }
         }
+
+        Write-Step "Catppuccin $($Flavors[$name])"
     }
-    if ($addedCount) {
-        Invoke-ChangeSet $document.Target { Save-SettingsDocument $document }
-        Write-Summary "Installed $addedCount theme and color scheme entries"
+
+    foreach ($settings in $terminals) {
+        Save-Settings $settings
+    }
+}
+
+function Remove-Presets {
+    foreach ($settings in $terminals) {
+        $fields = @(Get-ManagedFields $settings Terminal)
+
+        if (-not $fields.Count) {
+            continue
+        }
+
+        # Put the colors back first, then keep any preset that something else still uses.
+        $colors = @($fields | Where-Object { -not $_.Name })
+        Remove-ManagedFields $settings $colors
+
+        $used = ConvertTo-JsonText @($settings.Root.profiles, $settings.Root.theme)
+        $presets = @($fields | Where-Object { $_.Name -and -not $used.Contains("`"$($_.Name)`"") })
+        Remove-ManagedFields $settings $presets
+
+        Save-Settings $settings
+    }
+}
+
+if ($Help) {
+    Show-Usage
+
+    return
+}
+
+Invoke-Setup {
+    $terminals = @(Open-TerminalSettings $SettingsPath)
+
+    if ($Status) {
+        Show-Status
+
+        return
+    }
+
+    $canRemove = @($terminals | Where-Object { Get-ManagedFields $_ Terminal }).Count -gt 0
+
+    if ($Remove -and -not $canRemove) {
+        'Nothing to remove.'
+
+        return
+    }
+
+    if (-not $terminals.Count) {
+        throw 'Open Windows Terminal once, so it creates its settings.'
+    }
+
+    $answers = @{ Flavor = $Flavor.ToLowerInvariant() }
+
+    $operation = Invoke-Wizard @{
+        Title = 'Windows Terminal'
+        Update = 'Change colors'
+        Remove = 'Remove Catppuccin'
+        Mode = Get-WizardMode $options $Yes
+        Operation = if ($Remove) { 'remove' } else { 'install' }
+        CanRemove = $canRemove
+        Answers = $answers
+
+        Pages = @( { New-FlavorPage } )
+        Review = { Get-InstallFields $answers }
+        RemoveReview = { Get-RemoveFields }
+    }
+
+    if (-not $operation) {
+        return
+    }
+
+    if ($operation -eq 'remove') {
+        Write-Heading 'Remove Catppuccin'
+        Remove-Presets
     } else {
-        Write-Unchanged 'All selected themes and color schemes are already installed.'
+        Write-Heading 'Windows Terminal'
+        Install-Presets $answers.Flavor
     }
-    Write-Detail 'Select a scheme under Settings > Profiles > Appearance.'
-} catch {
-    if ($Menu) { throw }
-    Write-Failure $_.Exception.Message
-    exit 1
 }

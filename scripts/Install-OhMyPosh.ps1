@@ -3,10 +3,7 @@
 param(
     [ValidateSet('catppuccin', 'frappe', 'latte', 'macchiato', 'mocha')]
     [string]$Flavor = 'catppuccin',
-    [string]$SettingsPath,
-    [string]$ProfilePath = $PROFILE,
-    [string]$ThemeDirectory = (Join-Path $HOME '.poshthemes'),
-    [switch]$InstallFont,
+    [switch]$WindowsPowerShell,
     [switch]$Status,
     [switch]$Remove,
     [switch]$Yes,
@@ -15,125 +12,196 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
+
 . (Join-Path $PSScriptRoot '../lib/Setup.ps1')
 . (Join-Path $PSScriptRoot '../lib/Prompt.ps1')
-. (Join-Path $PSScriptRoot '../lib/Fonts.ps1')
-. (Join-Path $PSScriptRoot '../lib/WindowsFonts.ps1')
+. (Join-Path $PSScriptRoot '../lib/Download.ps1')
 
-try {
-    if ($Help) {
-        Write-Usage '.\scripts\Install-OhMyPosh.ps1 [options]' 'Manage a Catppuccin prompt for PowerShell.' ([ordered]@{
-            '-Flavor <name>' = 'catppuccin (default), frappe, latte, macchiato, or mocha.'
-            '-InstallFont' = 'Install Cascadia Mono Nerd Font and configure Windows Terminal.'
-            '-SettingsPath <path>' = 'Use a specific Windows Terminal settings file.'
-            '-ProfilePath <path>' = 'Use a specific PowerShell profile.'
-            '-ThemeDirectory <dir>' = 'Store downloaded themes in this directory.'
-            '-Status' = 'Check the binary, profile loader, themes and font settings.'
-            '-Remove' = 'Undo the managed loader, unshared themes and Terminal face.'
-            '-Yes' = 'Apply without confirmation.'
-            '-Help' = 'Show this help.'
-        })
-        Write-Detail 'Installed fonts are shared. Manage them separately with Install-Fonts.ps1.'
+$options = $PSBoundParameters
+$themeFolder = Join-Path $HOME '.poshthemes'
+$themeUrl = 'https://raw.githubusercontent.com/JanDeDobbeleer/oh-my-posh/main/themes'
+$themes = [ordered]@{ catppuccin = 'Catppuccin' }
+
+foreach ($name in $Flavors.Keys) {
+    $themes[$name] = $Flavors[$name]
+}
+
+function Show-Usage {
+    Write-Usage '.\scripts\Install-OhMyPosh.ps1 [options]' 'Set up Oh My Posh in PowerShell.' ([ordered]@{
+        '-Flavor NAME' = 'catppuccin (default), frappe, latte, macchiato or mocha'
+        '-WindowsPowerShell' = 'use Windows PowerShell, even if PowerShell 7 is installed'
+        '-Remove' = 'remove what this script set up'
+        '-Yes' = 'do not ask'
+        '-Status' = 'check the current setup'
+    })
+}
+
+function Get-ThemeFile {
+    param([string]$Name)
+
+    if ($Name -eq 'catppuccin') {
+        return 'catppuccin.omp.json'
+    }
+
+    return "catppuccin_$Name.omp.json"
+}
+
+# Name the theme that the profile loads, if it is one of ours.
+function Get-ProfileTheme {
+    $line = ($setup.Profiles | Where-Object { $_.Enabled } | Select-Object -First 1).Loader.Text
+
+    foreach ($name in $themes.Keys) {
+        if ($line -and $line.Contains((Get-ThemeFile $name))) {
+            return $themes[$name]
+        }
+    }
+}
+
+# Themes that still have the contents this script gave them.
+function Get-OwnedThemes {
+    foreach ($name in $themes.Keys) {
+        $path = Join-Path $themeFolder (Get-ThemeFile $name)
+
+        if (Test-CreatedFile $path OhMyPosh) {
+            $path
+        }
+    }
+}
+
+function Get-LoaderLine {
+    param([string]$Name)
+
+    $call = if ($setup.Program) { $setup.Program.Call } else { 'oh-my-posh' }
+
+    return "$call init pwsh --config `"`$HOME\.poshthemes\$(Get-ThemeFile $Name)`" | Invoke-Expression"
+}
+
+function Get-InstallFields {
+    param([hashtable]$Answers)
+
+    $theme = Join-Path $themeFolder (Get-ThemeFile $Answers.Theme)
+    New-Field Theme $themes[$Answers.Theme]
+
+    if (-not $setup.Program) {
+        New-Field Install 'Oh My Posh'
+    }
+
+    if (Test-ProfileChange $setup.Target OhMyPosh (Get-LoaderLine $Answers.Theme)) {
+        New-Field Edit $setup.Target.Shell.Profile
+    }
+
+    New-Field Edit $theme
+
+    if ([IO.File]::Exists($theme) -and $theme -notin $owned) {
+        New-Field Backup "$theme$BackupSuffix"
+    }
+
+    if (Test-ProfileBlocked $setup.Target.Shell.Path) {
+        New-Field Allow "$($setup.Target.Shell.Name) scripts"
+    }
+}
+
+function Get-RemoveFields {
+    foreach ($state in $setup.Profiles | Where-Object { $_.CanRemove }) {
+        New-Field Edit $state.Shell.Profile
+    }
+
+    foreach ($path in $owned) {
+        $label = if ([IO.File]::Exists("$path$BackupSuffix")) { 'Restore' } else { 'Delete' }
+        New-Field $label $path
+    }
+}
+
+function Install-OhMyPosh {
+    param([string]$Name)
+
+    if (-not $setup.Program) {
+        Install-WinGetPackage 'Oh My Posh' 'JanDeDobbeleer.OhMyPosh'
+        $setup.Program = Find-Program 'oh-my-posh'
+    }
+
+    if (-not $setup.Program) {
+        throw 'Could not find Oh My Posh after installing it. Try again in a new window.'
+    }
+
+    $file = Get-ThemeFile $Name
+    $bytes = Read-Download "$themeUrl/$file"
+
+    if (-not (ConvertFrom-JsonText ([Text.Encoding]::UTF8.GetString($bytes))).blocks) {
+        throw "$file is not a theme."
+    }
+
+    Save-CreatedFile (Join-Path $themeFolder $file) OhMyPosh $bytes
+
+    $shell = $setup.Target.Shell
+
+    if (Test-ProfileBlocked $shell.Path) {
+        Enable-Profile $shell.Name $shell.Path
+    }
+
+    Install-Loader $setup.Target OhMyPosh (Get-LoaderLine $Name)
+    Write-Note 'Open a new window to see it.'
+}
+
+function Remove-OhMyPosh {
+    foreach ($state in $setup.Profiles | Where-Object { $_.CanRemove }) {
+        Remove-Loader $state
+    }
+
+    foreach ($path in $owned) {
+        Remove-CreatedFile $path OhMyPosh
+    }
+}
+
+if ($Help) {
+    Show-Usage
+
+    return
+}
+
+Invoke-Setup {
+    $setup = Get-PromptSetup OhMyPosh 'oh-my-posh' $WindowsPowerShell
+
+    if ($Status) {
+        Write-PromptStatus $setup (Get-ProfileTheme)
+
         return
     }
 
-    $themes = [ordered]@{ catppuccin = 'Catppuccin' } + $PresetNames
-    $paths = [ordered]@{}
-    foreach ($id in $themes.Keys) {
-        $filename = if ($id -eq 'catppuccin') { 'catppuccin.omp.json' } else { "catppuccin_$id.omp.json" }
-        $paths[$id] = Join-Path (Resolve-FilePath $ThemeDirectory) $filename
-    }
-    $interactive = $Menu -or (-not $Yes -and -not $Remove -and -not $PSBoundParameters.Count)
-    $allProfiles = $interactive -or ($Status -and -not $PSBoundParameters.ContainsKey('ProfilePath'))
-    $terminal = Resolve-TerminalSettingsPath $SettingsPath -Optional
-    $info = Get-PromptInventory OhMyPosh $ProfilePath $paths -AllProfiles:$allProfiles -TerminalPath $terminal
-    if ($Status) { Show-PromptStatus $info; return }
-    $picker = $null
-    if ($interactive) {
-        $pages = @(
-            New-MenuPage Theme 'Oh My Posh theme' $themes
-            New-MenuPage Font 'Oh My Posh font' ([ordered]@{
-                leave = 'Leave fonts alone'
-                install = 'Install Cascadia Mono Nerd Font'
-            })
-        )
-        $picker = New-PromptPicker $info $pages
+    $owned = @(Get-OwnedThemes)
+    $canRemove = $owned.Count -gt 0 -or $setup.Profiles.CanRemove -contains $true
+
+    if ($Remove -and -not $canRemove) {
+        'Nothing to remove.'
+
+        return
     }
 
-    do {
-        if ($picker) {
-            if (-not (Read-SetupMenu $picker)) { return }
-            $Remove = $picker.Removing
-            if (-not $Remove) {
-                $Flavor = $picker.Answers.Theme
-                $InstallFont = $picker.Answers.Font -eq 'install'
-            }
-        }
-        $selection = Get-PromptSelection $info $picker
-        if ($Remove -and -not $selection.CanRemove) { Write-Unchanged 'No managed Oh My Posh setup to remove.'; return }
-        Start-Review
-        if ($Remove) {
-            Write-PromptRemoval $info $selection
-        } else {
-            if ($selection.Problem) { throw $selection.Problem }
-            $asset = $info.Assets[$Flavor.ToLowerInvariant()]
-            if ($asset.Problem) { throw $asset.Problem }
-            if ($asset.State -eq 'edited or replaced') { throw "Protected theme: $($asset.Path)" }
-            Write-Field 'Theme' $themes[$Flavor]
-            if ($asset.State -eq 'personal') { Write-Field 'Use existing' $asset.Path }
-            else { Write-Field 'Config' $asset.Path }
-            Write-Field 'Profile' $selection.Path
-            if ($InstallFont) {
-                if ($info.TerminalProblem) { throw $info.TerminalProblem }
-                if (-not $info.Terminal.Target.File.Id) { throw 'Specify an existing Terminal settings path.' }
-                $fonts = Get-FontInventory (Get-UserFontDirectory) 'cascadia-mono'
-                Write-Field 'Terminal' $terminal
-                Write-Field 'Font' 'Cascadia Mono Nerd Font (all profiles)'
-            }
-            if (-not $info.Program) { Write-Field 'Install' 'WinGet: JanDeDobbeleer.OhMyPosh (current user)' }
-            if ($selection.Live.Loader) { Write-Field 'Replaces' 'Current prompt loader' }
-        }
-        $confirmed = Confirm-SettingsChange 'Oh My Posh' -Remove:$Remove -Yes:$Yes -Navigation $picker
-    } while ($picker.Status -eq 'edit')
-    if (-not $confirmed) { return }
-    if ($Remove) { Invoke-PromptRemoval $info $selection; return }
+    $answers = @{ Theme = $Flavor.ToLowerInvariant() }
 
-    $checked = @($selection.Target, $asset.Target)
-    if ($InstallFont) {
-        $checked += $info.Terminal.Target
-        $checked += $fonts.Styles.Target
-        Set-TerminalFont $info.Terminal $FontCatalog['cascadia-mono'].Face $selection.Target.Key 'OhMyPosh'
+    $operation = Invoke-Wizard @{
+        Title = 'Oh My Posh'
+        Update = 'Change theme'
+        Remove = 'Remove Oh My Posh'
+        Mode = Get-WizardMode $options $Yes
+        Operation = if ($Remove) { 'remove' } else { 'install' }
+        CanRemove = $canRemove
+        Answers = $answers
+
+        Pages = @( { Add-ShellSwitch (New-Page Theme 'Theme' $themes) $setup } )
+        Review = { Get-InstallFields $answers }
+        RemoveReview = { Get-RemoveFields }
     }
-    Assert-Targets $checked
-    $program = $info.Program
-    if (-not $program) {
-        Install-PromptProgram 'oh-my-posh' 'JanDeDobbeleer.OhMyPosh' -UserScope
-        $program = Find-PromptProgram 'oh-my-posh'
-        if (-not $program) { throw 'Oh My Posh was not found after installation. Open a new session and rerun this script.' }
+
+    if (-not $operation) {
+        return
     }
-    $loader = "$($program.Call) init pwsh --config $(ConvertTo-PowerShellLiteral $asset.Path) | Invoke-Expression"
-    $content = $null
-    if ($asset.State -eq 'personal') {
-        if (-not (Read-Settings $asset.Path).blocks) { throw "Existing theme has no blocks: $($asset.Path)" }
+
+    if ($operation -eq 'remove') {
+        Write-Heading 'Remove Oh My Posh'
+        Remove-OhMyPosh
     } else {
-        $themeName = [IO.Path]::GetFileName($asset.Path)
-        Write-Step "Fetching $($themes[$Flavor]) prompt"
-        $theme = Get-RemoteSettings "https://raw.githubusercontent.com/JanDeDobbeleer/oh-my-posh/main/themes/$themeName"
-        if (-not $theme.blocks) { throw 'The downloaded prompt theme has no blocks.' }
-        $content = ConvertTo-Json -InputObject $theme -Depth 100
+        Write-Heading 'Oh My Posh'
+        Install-OhMyPosh $answers.Theme
     }
-    $installed = @(Invoke-ChangeSet $checked {
-        Save-PromptSetup $info $selection $loader $asset $content
-        if ($InstallFont) {
-            Install-FontSelection $fonts 'cascadia-mono'
-            Save-SettingsDocument $info.Terminal
-        }
-    })
-    if ($installed.Count) { Invoke-FontRefresh $installed }
-    Write-Summary 'Oh My Posh configured'
-    Write-ProfileHint $selection.Path
-} catch {
-    if ($Menu) { throw }
-    Write-Failure $_.Exception.Message
-    exit 1
 }

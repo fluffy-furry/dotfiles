@@ -3,8 +3,8 @@
 param(
     [ValidateSet('frappe', 'latte', 'macchiato', 'mocha')]
     [string]$Flavor = 'frappe',
-    [string]$ProfilePath = $PROFILE,
     [switch]$KeepConfig,
+    [switch]$WindowsPowerShell,
     [switch]$Status,
     [switch]$Remove,
     [switch]$Yes,
@@ -13,123 +13,237 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
+
 . (Join-Path $PSScriptRoot '../lib/Setup.ps1')
 . (Join-Path $PSScriptRoot '../lib/Prompt.ps1')
 
+$options = $PSBoundParameters
+
+function Show-Usage {
+    Write-Usage '.\scripts\Install-Starship.ps1 [options]' 'Set up Starship in PowerShell.' ([ordered]@{
+        '-Flavor NAME' = 'frappe (default), latte, macchiato or mocha'
+        '-KeepConfig' = 'keep your current Starship config'
+        '-WindowsPowerShell' = 'use Windows PowerShell, even if PowerShell 7 is installed'
+        '-Remove' = 'remove what this script set up'
+        '-Yes' = 'do not ask'
+        '-Status' = 'check the current setup'
+    })
+}
+
+function Get-ConfigPath {
+    if ($env:STARSHIP_CONFIG) {
+        return $env:STARSHIP_CONFIG
+    }
+
+    return Join-Path $HOME '.config/starship.toml'
+}
+
+# Name the Catppuccin flavor in the current config, if it has one.
+function Get-ConfigFlavor {
+    if (-not [IO.File]::Exists($config)) {
+        return
+    }
+
+    if ([IO.File]::ReadAllText($config) -match '(?m)^palette\s*=\s*[''"]catppuccin_(\w+)[''"]') {
+        return $Flavors[$Matches[1]]
+    }
+}
+
+function New-FlavorPage {
+    $choices = [ordered]@{}
+
+    foreach ($name in $Flavors.Keys) {
+        $choices[$name] = $Flavors[$name]
+    }
+
+    # There is nothing to keep on a fresh machine.
+    if ([IO.File]::Exists($config)) {
+        $choices.keep = 'Current config'
+    }
+
+    return Add-ShellSwitch (New-Page Flavor 'Catppuccin flavor' $choices) $setup
+}
+
+function Get-InstallFields {
+    param([hashtable]$Answers)
+
+    $title = if ($Answers.Flavor -eq 'keep') { 'Current config' } else { $Flavors[$Answers.Flavor] }
+    New-Field Flavor $title
+
+    if (-not $setup.Program) {
+        New-Field Install 'Starship'
+    }
+
+    if (Test-ProfileChange $setup.Target Starship (Get-LoaderLine)) {
+        New-Field Edit $setup.Target.Shell.Profile
+    }
+
+    if ($Answers.Flavor -ne 'keep') {
+        New-Field Edit $config
+
+        if ([IO.File]::Exists($config) -and -not $ownsConfig) {
+            New-Field Backup "$config$BackupSuffix"
+        }
+    }
+
+    if (Test-ProfileBlocked $setup.Target.Shell.Path) {
+        New-Field Allow "$($setup.Target.Shell.Name) scripts"
+    }
+}
+
+function Get-RemoveFields {
+    foreach ($state in $setup.Profiles | Where-Object { $_.CanRemove }) {
+        New-Field Edit $state.Shell.Profile
+    }
+
+    if ($ownsConfig) {
+        $label = if ([IO.File]::Exists("$config$BackupSuffix")) { 'Restore' } else { 'Delete' }
+        New-Field $label $config
+    }
+}
+
+function Get-LoaderLine {
+    $call = if ($setup.Program) { $setup.Program.Call } else { 'starship' }
+
+    if (-not $call.StartsWith('&')) {
+        $call = "&$call"
+    }
+
+    return "Invoke-Expression ($call init powershell)"
+}
+
+# Start from Starship's own preset, then switch the flavor, round the ends and add the hostname.
 function New-StarshipConfig {
-    param([string]$Executable, [string]$Palette)
+    param([string]$Name)
 
-    # Native redirection in Windows PowerShell would re-encode the Nerd Font glyphs.
-    $temporary = [IO.Path]::GetTempFileName()
+    $file = [IO.Path]::GetTempFileName()
+
     try {
-        Invoke-CheckedCommand $Executable @('preset', 'catppuccin-powerline', '--output', $temporary, '--force') | Out-Null
-        $preset = [IO.File]::ReadAllText($temporary, [Text.UTF8Encoding]::new($false, $true))
+        # Let Starship write the file, because Windows PowerShell garbles icons in a pipe.
+        $arguments = 'preset', 'catppuccin-powerline', '--output', $file, '--force'
+        Invoke-Program 'Starship preset' $setup.Program.Path $arguments -Silent
+
+        $text = [IO.File]::ReadAllText($file)
     } finally {
-        [IO.File]::Delete($temporary)
+        [IO.File]::Delete($file)
     }
 
-    $paletteLine = [regex]'(?m)^palette[ \t]*=[^\r\n]*'
-    $pointed = "[$([char]0xE0B0)]"
-    $rounded = "[$([char]0xE0B4)]"
-    if ($paletteLine.Matches($preset).Count -ne 1 -or
-        -not $preset.Contains("[palettes.catppuccin_$Palette]") -or -not $preset.Contains($pointed)) {
-        throw 'This Starship preset is missing its palette or separators. Upgrade Starship and try again.'
+    $palette = [regex]'(?m)^palette[ \t]*=[^\r\n]*'
+    $arrow = "[$([char]0xE0B0)]"
+    $halfCircle = "[$([char]0xE0B4)]"
+
+    $expected = $palette.IsMatch($text) -and
+        $text.Contains("[palettes.catppuccin_$Name]") -and
+        $text.Contains($arrow) -and
+        $text.Contains('$username') -and
+        -not $text.Contains('[hostname]')
+
+    if (-not $expected) {
+        throw 'The Catppuccin preset changed, so this script needs an update.'
     }
 
-    $preset = $paletteLine.Replace($preset, "palette = 'catppuccin_$Palette'").Replace($pointed, $rounded)
-    if ([regex]::Matches($preset, '\$username').Count -ne 1 -or $preset.Contains('[hostname]')) {
-        throw 'The Starship preset has an unexpected username or hostname format. No settings were changed.'
-    }
-    $preset = $preset.Replace('$username', '$username$hostname') + @'
+    $text = $palette.Replace($text, "palette = 'catppuccin_$Name'")
+    $text = $text.Replace($arrow, $halfCircle).Replace('$username', '$username$hostname')
+
+    return $text.TrimEnd() + @'
+
 
 [hostname]
 ssh_only = false
 trim_at = "."
 style = "bg:red fg:crust"
 format = "[@$hostname]($style)"
+
 '@
-    return $preset.TrimEnd() + "`n"
 }
 
-try {
-    if ($Help) {
-        Write-Usage '.\scripts\Install-Starship.ps1 [options]' 'Manage Starship in a PowerShell profile.' ([ordered]@{
-            '-Flavor <name>' = 'Catppuccin: frappe (default), latte, macchiato, or mocha.'
-            '-KeepConfig' = 'Leave the Starship config alone.'
-            '-ProfilePath <path>' = 'Use a specific PowerShell profile.'
-            '-Status' = 'Check the binary, profile loader and preset.'
-            '-Remove' = 'Undo the managed loader and remove an unchanged, unshared preset.'
-            '-Yes' = 'Apply without confirmation.'
-            '-Help' = 'Show this help.'
-        })
-        Write-Detail 'Uses STARSHIP_CONFIG or ~/.config/starship.toml. Icons need a Nerd Font.'
+function Install-Starship {
+    param([string]$Name)
+
+    if (-not $setup.Program) {
+        Install-WinGetPackage 'Starship' 'Starship.Starship'
+        $setup.Program = Find-Program 'starship'
+    }
+
+    if (-not $setup.Program) {
+        throw 'Could not find Starship after installing it. Try again in a new window.'
+    }
+
+    if ($Name -ne 'keep') {
+        $text = New-StarshipConfig $Name
+        Save-CreatedFile $config Starship ([Text.Encoding]::UTF8.GetBytes($text))
+    }
+
+    $shell = $setup.Target.Shell
+
+    if (Test-ProfileBlocked $shell.Path) {
+        Enable-Profile $shell.Name $shell.Path
+    }
+
+    Install-Loader $setup.Target Starship (Get-LoaderLine)
+    Write-Note 'Open a new window to see it.'
+}
+
+function Remove-Starship {
+    foreach ($state in $setup.Profiles | Where-Object { $_.CanRemove }) {
+        Remove-Loader $state
+    }
+
+    if ($ownsConfig) {
+        Remove-CreatedFile $config Starship
+    }
+}
+
+if ($Help) {
+    Show-Usage
+
+    return
+}
+
+Invoke-Setup {
+    $config = Get-ConfigPath
+    $setup = Get-PromptSetup Starship 'starship' $WindowsPowerShell
+
+    if ($Status) {
+        Write-PromptStatus $setup (Get-ConfigFlavor)
+
         return
     }
 
-    $config = if ($env:STARSHIP_CONFIG) { Resolve-FilePath $env:STARSHIP_CONFIG } else { Join-Path $HOME '.config/starship.toml' }
-    $interactive = $Menu -or (-not $Yes -and -not $Remove -and -not $PSBoundParameters.Count)
-    $allProfiles = $interactive -or ($Status -and -not $PSBoundParameters.ContainsKey('ProfilePath'))
-    $info = Get-PromptInventory Starship $ProfilePath @{ preset = $config } -AllProfiles:$allProfiles
-    if ($Status) { Show-PromptStatus $info; return }
-    $asset = $info.Assets.preset
-    $picker = $null
-    if ($interactive) {
-        $choices = [ordered]@{}
-        if ($asset.State -in 'absent', 'managed') { $choices += $PresetNames }
-        $choices['keep'] = 'Keep my Starship config'
-        $picker = New-PromptPicker $info (New-MenuPage Preset 'Starship' $choices)
+    $ownsConfig = Test-CreatedFile $config Starship
+    $canRemove = $ownsConfig -or $setup.Profiles.CanRemove -contains $true
+
+    if ($Remove -and -not $canRemove) {
+        'Nothing to remove.'
+
+        return
     }
 
-    do {
-        if ($picker) {
-            if (-not (Read-SetupMenu $picker)) { return }
-            $Remove = $picker.Removing
-            $KeepConfig = $picker.Answers.Preset -eq 'keep'
-            if (-not ($KeepConfig -or $Remove)) { $Flavor = $picker.Answers.Preset }
-        }
-        $selection = Get-PromptSelection $info $picker
-        if ($Remove -and $KeepConfig) { $selection.Assets = @() }
-        if ($Remove -and -not ($selection.UndoLoader -or $selection.Assets.Count)) {
-            Write-Unchanged 'No managed Starship setup to remove.'
-            return
-        }
-        Start-Review
-        if ($Remove) {
-            Write-PromptRemoval $info $selection
-        } else {
-            if ($selection.Problem) { throw $selection.Problem }
-            if (-not $KeepConfig -and $asset.State -notin 'managed', 'absent') {
-                throw "Protected Starship config: $config. Use -KeepConfig to leave it alone."
-            }
-            $label = if ($KeepConfig) { 'Keep current settings' } else { "Catppuccin $($PresetNames[$Flavor])" }
-            Write-Field 'Preset' $label
-            Write-Field 'Config' $config
-            Write-Field 'Profile' $selection.Path
-            if (-not $info.Program) { Write-Field 'Install' 'WinGet: Starship.Starship' }
-            if ($selection.Live.Owner -eq 'OhMyPosh') { Write-Field 'Replaces' 'Oh My Posh loader' }
-        }
-        $confirmed = Confirm-SettingsChange 'Starship' -Remove:$Remove -Yes:$Yes -Navigation $picker
-    } while ($picker.Status -eq 'edit')
-    if (-not $confirmed) { return }
-    if ($Remove) { Invoke-PromptRemoval $info $selection; return }
+    $answers = @{ Flavor = if ($KeepConfig) { 'keep' } else { $Flavor } }
 
-    $checked = @($selection.Target)
-    if (-not $KeepConfig) { $checked += $asset.Target }
-    Assert-Targets $checked
-    $program = $info.Program
-    if (-not $program) {
-        Install-PromptProgram 'starship' 'Starship.Starship'
-        $program = Find-PromptProgram 'starship'
-        if (-not $program) { throw 'Starship was not found after installation. Open a new session and rerun this script.' }
+    $operation = Invoke-Wizard @{
+        Title = 'Starship'
+        Update = 'Change flavor'
+        Remove = 'Remove Starship'
+        Mode = Get-WizardMode $options $Yes
+        Operation = if ($Remove) { 'remove' } else { 'install' }
+        CanRemove = $canRemove
+        Answers = $answers
+
+        Pages = @( { New-FlavorPage } )
+        Review = { Get-InstallFields $answers }
+        RemoveReview = { Get-RemoveFields }
     }
-    $loader = "Invoke-Expression ($($program.Call) init powershell)"
-    if (-not $selection.Managed -and $selection.Live.Owner -eq 'Starship') { $loader = $selection.Live.Loader }
-    $content = if (-not $KeepConfig) { New-StarshipConfig $program.Path $Flavor.ToLowerInvariant() }
-    Invoke-ChangeSet $checked { Save-PromptSetup $info $selection $loader $asset $content }
-    Write-Summary 'Starship configured'
-    Write-ProfileHint $selection.Path
-} catch {
-    if ($Menu) { throw }
-    Write-Failure $_.Exception.Message
-    exit 1
+
+    if (-not $operation) {
+        return
+    }
+
+    if ($operation -eq 'remove') {
+        Write-Heading 'Remove Starship'
+        Remove-Starship
+    } else {
+        Write-Heading 'Starship'
+        Install-Starship $answers.Flavor
+    }
 }

@@ -7,108 +7,164 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
+$Menu = $null
+
 . (Join-Path $PSScriptRoot 'lib/Setup.ps1')
 
 $tools = @(
-    @{ Group = 'Shell'; Color = 'Yellow'; Name = 'PowerShell7'; Title = 'PowerShell 7' }
-    @{ Group = 'Prompt'; Color = 'Teal'; Name = 'Starship'; Title = 'Starship' }
-    @{ Name = 'OhMyPosh'; Title = 'Oh My Posh' }
-    @{ Group = 'Appearance'; Color = 'Info'; Name = 'CatppuccinWindowsTerminal'; Title = 'Windows Terminal' }
-    @{ Name = 'Fonts'; Title = 'Nerd Fonts' }
+    @{ Script = 'Install-PowerShell7'; Title = 'PowerShell 7' }
+    @{ Script = 'Install-CatppuccinWindowsTerminal'; Title = 'Windows Terminal colors' }
+    @{ Script = 'Install-Fonts'; Title = 'Fonts' }
+    @{ Script = 'Install-Starship'; Title = 'Starship' }
+    @{ Script = 'Install-OhMyPosh'; Title = 'Oh My Posh' }
 )
 
-function Get-ToolPath {
-    param([string]$Name)
-
-    return Join-Path $PSScriptRoot "scripts/Install-$Name.ps1"
+foreach ($tool in $tools) {
+    $tool.Path = Join-Path $PSScriptRoot "scripts/$($tool.Script).ps1"
 }
 
-function Update-ToolStatus {
-    param([switch]$Show)
+function Show-Usage {
+    Write-Usage '.\dotfiles.ps1 [options]' 'Set up a Windows machine.' ([ordered]@{
+        '-Status' = 'check what is installed'
+        '-List' = 'show the scripts behind the menu'
+    })
+}
 
+function Show-Scripts {
     foreach ($tool in $tools) {
-        if ($Show) { Write-Section $tool.Title }
-        try {
-            $report = @(& (Get-ToolPath $tool.Name) -Status -Menu @{})
-            $tool.Detail = $report[0]
-            $tool.Style = switch -Regex ($tool.Detail) {
-                'protected|partial|edited|missing|unavailable' { 'Yellow'; break }
-                '^Not installed|^0/|not found' { 'Dim'; break }
-                default { 'Green' }
-            }
-            if ($Show) { $report }
-        } catch {
-            $tool.Detail = 'Unavailable'
-            $tool.Style = 'Yellow'
-            if ($Show) { Write-Caution $_.Exception.Message }
-        }
+        '{0,-24} {1}' -f $tool.Title, $tool.Path
     }
 }
 
-function Invoke-Tool {
+function Show-Status {
+    foreach ($tool in $tools) {
+        $lines = @(& $tool.Path -Status)
+
+        if (-not $lines.Count) {
+            $lines = @('Check failed')
+        }
+
+        "$($tool.Title): $($lines[0])"
+        $lines | Select-Object -Skip 1
+    }
+}
+
+# Turn the first line of a status report into the short state on the right of the menu.
+function Get-ToolState {
     param([hashtable]$Tool)
 
-    $run = @{ Timer = [Diagnostics.Stopwatch]::new() }
     try {
-        & (Get-ToolPath $Tool.Name) -Menu $run
+        $state = @(& $Tool.Path -Status -Menu @{ Screen = $Screen })[0]
     } catch {
-        Write-Failure $_.Exception.Message
-        $run.Status = 'failed'
+        return 'check failed'
     }
-    switch ($run.Status) {
-        'interrupted' { exit 130 }
-        'quit' { exit 0 }
-        'back' { return }
-        'ok' {
-            $seconds = [Math]::Floor($run.Timer.Elapsed.TotalSeconds)
-            $Tool.Result = @{ Text = "ok  $($seconds)s"; Style = 'Green' }
-        }
-        'failed' { $Tool.Result = @{ Text = 'failed'; Style = 'Red' } }
-        default { $Tool.Result = @{ Text = $run.Status; Style = 'Yellow' } }
+
+    switch ($state) {
+        'Not installed' { return '--' }
+        'Installed' { return 'ok' }
+        default { return $state -replace '^Installed, ', '' }
     }
 }
 
-try {
-    if ($Help) {
-        Write-Usage '.\dotfiles.ps1 [options]' 'Manage Windows shell and appearance settings.' ([ordered]@{
-            '-Status' = 'Check live settings without changing them.'
-            '-List' = 'Show the standalone commands.'
-            '-Help' = 'Show this help.'
-        })
-        Write-Detail 'Windows PowerShell 5.1 is enough. PowerShell 7 is optional.'
-        Write-Detail 'Enter opens a tool. R refreshes status. Esc goes back. Q quits.'
-        Write-Detail 'Space checks a box. A toggles all. Reviews start on Cancel.'
-        Write-Detail 'Removal is available only for changes made by this setup.'
-        return
-    }
-    if ($Status) { Update-ToolStatus -Show; return }
-    if ($List) {
-        foreach ($tool in $tools) { '& ' + (ConvertTo-PowerShellLiteral (Get-ToolPath $tool.Name)) }
-        return
+function New-HomePage {
+    $choices = [ordered]@{}
+    $details = @{}
+
+    foreach ($tool in $tools) {
+        $choices[$tool.Script] = $tool.Title
+        $details[$tool.Script] = $tool.State
     }
 
-    Assert-PromptTerminal 'Use -Status or -List.'
-    if ([Console]::IsOutputRedirected) { throw 'The menu needs terminal output. Use -Status or -List.' }
-    . (Join-Path $PSScriptRoot 'lib/Prompt.ps1')
-    $terminal = if ($env:WT_SESSION) { 'Windows Terminal' } else { $Host.Name }
-    $winget = Get-Command winget.exe -CommandType Application -ErrorAction SilentlyContinue
-    Write-Logo ([ordered]@{
-        Shell = "PowerShell $($PSVersionTable.PSVersion.Major).$($PSVersionTable.PSVersion.Minor)"
-        Host = $terminal
-        WinGet = if ($winget) { 'available' } else { 'not found' }
-        Prompt = Get-ActivePromptName
-    })
+    $page = New-Page Home '' $choices $details
+    $page.Hints = 'ENTER OPEN   Q QUIT'
 
-    $launcher = @{ Name = 'Home'; Index = 0; Items = $tools + @{ Name = 'quit'; Title = 'Quit' } }
+    return $page
+}
+
+# Show the menu right away and fill in each state as it arrives.
+function Update-Tools {
+    param([hashtable]$Position)
+
+    foreach ($tool in $tools) {
+        $tool.State = '...'
+    }
+
+    foreach ($tool in $tools) {
+        Show-List (New-HomePage) $Position 'ENTER OPEN   Q QUIT'
+        $tool.State = Get-ToolState $tool
+    }
+}
+
+# Keep a script's output on screen until the user has read it.
+function Wait-AnyKey {
+    $control = [Console]::TreatControlCAsInput
+
+    try {
+        [Console]::TreatControlCAsInput = $true
+        Clear-Keys
+
+        Write-Line
+        [Console]::Out.Write((Format-Color Bright '  > PRESS ANY KEY '))
+        $null = [Console]::ReadKey($true)
+        Clear-Progress
+    } finally {
+        [Console]::TreatControlCAsInput = $control
+    }
+}
+
+function Show-Menu {
+    Assert-Menu
+
+    $position = @{ Index = 0; Checked = @() }
+    $refresh = $true
+
     while ($true) {
-        Update-ToolStatus
-        $action = Read-MenuPage $launcher
-        if ($action -eq 'refresh') { continue }
-        $tool = $launcher.Items[$launcher.Index]
-        if ($action -ne 'next' -or $tool.Name -eq 'quit') { return }
-        Invoke-Tool $tool
+        Open-Screen
+
+        if ($refresh) {
+            Update-Tools $position
+        }
+
+        $action = Read-List (New-HomePage) $position
+
+        if ($action -ne 'next') {
+            return
+        }
+
+        # A script replaces this when the user leaves without running it.
+        $run = @{ Screen = $Screen; Result = 'done' }
+        & $tools[$position.Index].Path -Menu $run
+
+        if ($run.Result -eq 'quit') {
+            return
+        }
+
+        $refresh = $run.Result -eq 'done'
+
+        if ($refresh) {
+            Wait-AnyKey
+        }
     }
-} catch {
-    Write-Failure $_.Exception.Message
-    exit 1
+}
+
+if ($Help) {
+    Show-Usage
+
+    return
+}
+
+if ($List) {
+    Show-Scripts
+
+    return
+}
+
+if ($Status) {
+    Show-Status
+
+    return
+}
+
+Invoke-Setup {
+    Show-Menu
 }

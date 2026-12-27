@@ -13,166 +13,298 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
+
 . (Join-Path $PSScriptRoot '../lib/Setup.ps1')
+. (Join-Path $PSScriptRoot '../lib/Settings.ps1')
 . (Join-Path $PSScriptRoot '../lib/Fonts.ps1')
 . (Join-Path $PSScriptRoot '../lib/WindowsFonts.ps1')
 
-function Show-FontStatus {
-    param($Inventory)
+$options = $PSBoundParameters
 
-    $complete = $partial = $protected = 0
-    $details = foreach ($id in $FontCatalog.Keys) {
-        $family = $FontCatalog[$id]
-        $stats = $Inventory.Families[$id]
-        if ($stats.Count -eq $family.Styles) { $complete++ }
-        elseif ($stats.Count -or $stats.Protected) { $partial++ }
-        $protected += $stats.Protected
-        $line = '  {0,-27} {1,2}/{2} styles, {3} removable' -f $family.Label, $stats.Count, $family.Styles, $stats.Removable
-        if ($stats.Protected) { $line += ", $($stats.Protected) protected" }
-        if ($stats.Faces.Count) { $line += ", $($stats.Faces.Count) Terminal fields" }
-        $line
-    }
-    $summary = "$complete/$($FontCatalog.Count) installed"
-    if ($partial) { $summary += ", $partial partial" }
-    if ($protected) { $summary += ", $protected protected" }
-    $summary
-    $details
+function Show-Usage {
+    Write-Usage '.\scripts\Install-Fonts.ps1 [options]' 'Install or remove Nerd Fonts for the current user.' ([ordered]@{
+        '-Font IDS' = 'font IDs separated by commas, or "all"'
+        '-TerminalFont ID' = 'use one of them in Windows Terminal'
+        '-SettingsPath FILE' = 'edit this settings.json instead of the default ones'
+        '-Remove' = 'remove the named fonts'
+        '-Yes' = 'do not ask'
+        '-Status' = 'check installed fonts'
+        '-List' = 'show font IDs'
+    })
 }
 
-try {
-    if ($Help) {
-        Write-Usage '.\scripts\Install-Fonts.ps1 [options]' 'Manage Nerd Fonts for the current Windows user.' ([ordered]@{
-            '-Font <ids>' = 'Choose one ID, a comma-separated list, or all.'
-            '-TerminalFont <id>' = 'Use one selected font for every Windows Terminal profile.'
-            '-SettingsPath <path>' = 'Choose a Terminal settings file to configure or undo.'
-            '-List' = 'Show font IDs and families.'
-            '-Status' = 'Check font files, registrations and Terminal face.'
-            '-Remove' = 'Remove only verified files, registrations and face changes.'
-            '-Yes' = 'Skip confirmation. With -Remove, default to all managed fonts.'
-            '-Help' = 'Show this help.'
-        })
-        Write-Detail 'Without -Font, use Space to check families, Enter to continue and Esc to go back.'
-        Write-Detail 'Requires Windows 10 1809 or later and tar.exe with XZ support or 7-Zip.'
-        Write-Detail 'Example: .\scripts\Install-Fonts.ps1 -Font all -TerminalFont jetbrains-mono'
-        return
+function Show-FontIds {
+    foreach ($id in $Fonts.Keys) {
+        '{0,-18} {1}' -f $id, $Fonts[$id].Face
     }
-    if ($List) {
-        foreach ($id in $FontCatalog.Keys) { '{0,-18} {1}' -f $id, $FontCatalog[$id].Label }
-        return
+}
+
+function Get-FontState {
+    param([hashtable]$Entry)
+
+    if ($Entry.Installed -eq $Entry.Total) {
+        return 'installed'
     }
 
-    $directory = Get-UserFontDirectory -Inspect
-    $terminalPath = Resolve-TerminalSettingsPath $SettingsPath -Optional
-    $document = $null
-    if ($terminalPath) {
-        try { $document = Open-SettingsDocument $terminalPath }
-        catch { $terminalProblem = "$_" }
+    if ($Entry.Installed) {
+        return "$($Entry.Installed) of $($Entry.Total)"
     }
-    $inventory = Get-FontInventory $directory -Terminal $document
-    if ($Status) {
-        Show-FontStatus $inventory
-        if ($terminalProblem) { "  Protected Terminal settings: $terminalProblem" }
-        elseif ($document.Target.File.Id) {
-            $face = $document.Root.profiles.defaults.font.face
-            if (-not $face) { $face = 'not set' }
-            "  Terminal: $terminalPath (default face: $face)"
-        }
-        return
-    }
-    if ($Remove -and -not $inventory.CanRemove) { Write-Unchanged 'No managed fonts to remove.'; return }
-    $picker = $null
-    if (-not $PSBoundParameters.ContainsKey('Font') -and -not ($Remove -and $Yes)) {
-        if ($Yes -or $TerminalFont -or ($SettingsPath -and -not $Remove)) {
-            throw 'Supply -Font with these options. Use -List to see font IDs.'
-        }
-        $install = @(New-FontMenu $inventory)
-        $undo = @(New-FontMenu $inventory -Remove)
-        $picker = New-SetupPicker 'Nerd Fonts' $install $undo -CanRemove:$inventory.CanRemove -Remove:$Remove `
-            -InstallTitle 'Install or repair' -RemoveTitle 'Remove font families'
+
+    return '--'
+}
+
+function Show-Status {
+    $complete = @($inventory.Values | Where-Object { $_.Installed -eq $_.Total }).Count
+    $any = @($inventory.Values | Where-Object { $_.Installed }).Count
+
+    if (-not $any) {
+        'Not installed'
+    } elseif ($complete -eq $inventory.Count) {
+        'Installed'
     } else {
-        if ($Remove -and -not $PSBoundParameters.ContainsKey('Font')) { $Font = 'all' }
-        $selected = @(Resolve-FontSelection $Font)
-        if ($TerminalFont -and ($Remove -or $TerminalFont -notin $selected)) {
-            throw '-TerminalFont must name one font selected for installation.'
-        }
-        if ($SettingsPath -and -not ($TerminalFont -or $Remove)) { throw '-SettingsPath requires -TerminalFont or -Remove.' }
+        "$complete of $($inventory.Count)"
     }
 
-    do {
-        if ($picker) {
-            if (-not (Read-SetupMenu $picker)) { return }
-            $Remove = $picker.Removing
-            $selected = $picker.Answers.Fonts
-            $TerminalFont = if (-not $Remove -and $picker.Answers.Terminal -ne 'leave') { $picker.Answers.Terminal }
-        }
-        if ($Remove) {
-            $selected = @($selected | Where-Object { $inventory.Families[$_].Eligible })
-            if (-not $selected.Count) { Write-Unchanged 'No matching managed fonts.'; return }
-        }
-        $styles = @($inventory.Styles | Where-Object { $_.Id -in $selected -and (-not $Remove -or $_.Removable) })
-        $faces = @(Get-ManagedFields $document Fonts $selected)
-        Start-Review
-        foreach ($id in $selected) {
-            $family = $FontCatalog[$id]
-            if ($Remove) {
-                $files = @($styles | Where-Object { $_.Id -eq $id -and $_.RemoveFile }).Count
-                $keys = @($styles | Where-Object { $_.Id -eq $id -and $_.Unregister }).Count
-                Write-Field 'Remove' "$($family.Label) ($files files, $keys registrations)"
-            } else {
-                Write-Field 'Family' "$($family.Label) ($($family.Styles) styles)"
-            }
-        }
-        if ($Remove) {
-            Write-Field 'From' $directory
-            if ($faces.Count) { Write-Field 'Undo face' "$terminalPath ($($faces.Count) fields)" }
-            Write-Field 'Keep' 'Existing, edited and linked items'
-        } else {
-            Write-Field 'Install to' $directory
-            if ($TerminalFont) {
-                if ($terminalProblem) { throw $terminalProblem }
-                if (-not $document.Target.File.Id) { throw 'Specify an existing Windows Terminal settings path.' }
-                Write-Field 'Terminal' $terminalPath
-                Write-Field 'Font face' "$($FontCatalog[$TerminalFont].Face) (all profiles)"
-            } else {
-                Write-Field 'Terminal' 'Leave settings alone'
-            }
-        }
-        $confirmed = Confirm-SettingsChange 'Nerd Fonts' -Remove:$Remove -Yes:$Yes -Navigation $picker
-    } while ($picker.Status -eq 'edit')
-    if (-not $confirmed) { return }
+    foreach ($id in $Fonts.Keys) {
+        '  {0,-18} {1}' -f $id, (Get-FontState $inventory[$id])
+    }
+}
 
-    $checked = @($styles.Target)
-    if ($TerminalFont -or ($Remove -and $faces.Count)) { $checked += $document.Target }
-    if ($Remove) {
-        Invoke-ChangeSet $checked {
-            Remove-FontSelection $inventory $styles
-            if ($faces.Count) {
-                Remove-ManagedFields $document $faces
-                Save-SettingsDocument $document
-            }
-        } -Removing
-        Write-Summary 'Removed managed Nerd Fonts setup'
-        Write-Detail 'Sign out and back in if a font remains visible.'
+# Fonts that this user has at least one file of.
+function Get-RemovableFonts {
+    foreach ($id in $Fonts.Keys) {
+        if ($inventory[$id].Paths.Count -or $inventory[$id].Names.Count) {
+            $id
+        }
+    }
+}
+
+function New-FontPage {
+    param([string]$Title, [string[]]$Ids)
+
+    $choices = [ordered]@{}
+    $details = @{}
+
+    foreach ($id in $Ids) {
+        $choices[$id] = $Fonts[$id].Name
+        $details[$id] = Get-FontState $inventory[$id]
+    }
+
+    return New-Page Fonts $Title $choices $details -Multiple
+}
+
+function New-TerminalPage {
+    param([hashtable]$Answers)
+
+    if (-not $terminals.Count) {
         return
     }
 
-    if ((Get-UserFontDirectory) -ne $directory) { throw 'The font directory changed after review.' }
-    foreach ($style in $styles) { if ($style.Problem) { throw $style.Problem } }
-    if ($TerminalFont) { Set-TerminalFont $document $FontCatalog[$TerminalFont].Face $TerminalFont }
-    $installed = @(Invoke-ChangeSet $checked {
-        Install-FontSelection $inventory $selected
-        if ($TerminalFont) { Save-SettingsDocument $document }
-    })
-    if ($installed.Count) {
-        Write-Status 'Register fonts for this user' "$($installed.Count) styles" Green
-        Invoke-FontRefresh $installed
-    } elseif (-not $document.Changed) {
-        Write-Unchanged 'The selected fonts and settings are current.'
+    $choices = [ordered]@{ keep = 'Current font' }
+
+    foreach ($id in $Answers.Fonts) {
+        $choices[$id] = $Fonts[$id].Name
+    }
+
+    return New-Page Terminal 'Windows Terminal font' $choices
+}
+
+function Get-InstallFields {
+    param([hashtable]$Answers)
+
+    foreach ($id in $Answers.Fonts) {
+        New-Field Fonts $Fonts[$id].Face
+    }
+
+    New-Field To (Get-FontFolder)
+
+    if (-not (Find-Unpacker)) {
+        New-Field Install '7-Zip'
+    }
+
+    if ($Answers.Terminal -and $Answers.Terminal -ne 'keep') {
+        New-Field Terminal $Fonts[$Answers.Terminal].Face
+
+        foreach ($settings in $terminals) {
+            New-Field Edit $settings.Name
+        }
+    }
+}
+
+# Font settings in Windows Terminal that point to one of these fonts.
+function Get-FontSettings {
+    param([hashtable]$Settings, [string[]]$Ids)
+
+    $faces = foreach ($id in $Ids) {
+        $Fonts[$id].Face
+    }
+
+    Get-ManagedFields $Settings Fonts, OhMyPosh | Where-Object { $_.After -in $faces }
+}
+
+function Get-RemoveFields {
+    param([hashtable]$Answers)
+
+    foreach ($id in $Answers.Fonts) {
+        New-Field Fonts $Fonts[$id].Face
+    }
+
+    New-Field From (Get-FontFolder)
+
+    foreach ($settings in $terminals) {
+        if (Get-FontSettings $settings $Answers.Fonts) {
+            New-Field Edit $settings.Name
+        }
+    }
+}
+
+function Install-Fonts {
+    param([hashtable]$Answers)
+
+    $unpacker = Find-Unpacker
+
+    if (-not $unpacker) {
+        Install-WinGetPackage '7-Zip' '7zip.7zip'
+        $unpacker = Find-Unpacker
+    }
+
+    if (-not $unpacker) {
+        throw 'Could not find 7-Zip after installing it.'
+    }
+
+    $work = Join-Path ([IO.Path]::GetTempPath()) "dotfiles-$([guid]::NewGuid())"
+
+    try {
+        $null = [IO.Directory]::CreateDirectory($work)
+
+        # Nothing is installed until every font has been downloaded and checked.
+        $files = foreach ($id in $Answers.Fonts) {
+            Get-FontPackage $id $unpacker $work
+        }
+
+        $paths = Install-FontPackage $files
+    } finally {
+        if ([IO.Directory]::Exists($work)) {
+            [IO.Directory]::Delete($work, $true)
+        }
+    }
+
+    Enable-FontFiles $paths
+    Write-Step (Get-FontFolder)
+
+    if ($Answers.Terminal -and $Answers.Terminal -ne 'keep') {
+        foreach ($settings in $terminals) {
+            Set-TerminalFont $settings $Fonts[$Answers.Terminal].Face
+            Save-Settings $settings
+        }
+    }
+}
+
+function Remove-Fonts {
+    param([hashtable]$Answers)
+
+    $locked = 0
+
+    foreach ($settings in $terminals) {
+        $fields = @(Get-FontSettings $settings $Answers.Fonts)
+
+        if ($fields.Count) {
+            Remove-ManagedFields $settings $fields
+            Save-Settings $settings
+        }
+    }
+
+    foreach ($id in $Answers.Fonts) {
+        Disable-FontFiles $inventory[$id].Paths
+        $locked += Remove-FontPackage $inventory[$id]
+        Write-Step $Fonts[$id].Name 'removed'
+    }
+
+    if ($locked) {
+        Write-Note "$locked files are in use. Sign out, then remove the fonts again."
+    }
+}
+
+if ($Help) {
+    Show-Usage
+
+    return
+}
+
+if ($List) {
+    Show-FontIds
+
+    return
+}
+
+Invoke-Setup {
+    $inventory = Get-FontInventory
+
+    if ($Status) {
+        Show-Status
+
         return
     }
-    Write-Summary 'Nerd Fonts configured'
-} catch {
-    if ($Menu) { throw }
-    Write-Failure $_.Exception.Message
-    exit 1
+
+    $terminals = @(Open-TerminalSettings $SettingsPath)
+    $removable = @(Get-RemovableFonts)
+    $mode = Get-WizardMode $options $Yes
+    $answers = @{ Fonts = @(Resolve-FontIds $Font); Terminal = $TerminalFont }
+
+    if ($Remove -and $answers.Fonts.Count) {
+        $answers.Fonts = @($answers.Fonts | Where-Object { $_ -in $removable })
+    }
+
+    if ($Remove -and (-not $removable.Count -or ($Font -and -not $answers.Fonts.Count))) {
+        'Nothing to remove.'
+
+        return
+    }
+
+    if (-not $answers.Fonts.Count) {
+        if ($mode -eq 'yes') {
+            throw '-Yes needs -Font with font IDs, or "all".'
+        }
+
+        $mode = 'menu'
+    }
+
+    if ($TerminalFont -and $TerminalFont -notin $answers.Fonts) {
+        throw '-TerminalFont must be one of the fonts in -Font.'
+    }
+
+    if ($TerminalFont -and -not $terminals.Count) {
+        throw 'Open Windows Terminal once, so it creates its settings.'
+    }
+
+    $operation = Invoke-Wizard @{
+        Title = 'Fonts'
+        Update = 'Install'
+        Remove = 'Remove fonts'
+        Mode = $mode
+        Operation = if ($Remove) { 'remove' } else { 'install' }
+        CanRemove = $removable.Count -gt 0
+        Answers = $answers
+
+        Pages = @(
+            { New-FontPage 'Fonts' $Fonts.Keys }
+            { New-TerminalPage $answers }
+        )
+        Review = { Get-InstallFields $answers }
+
+        RemovePages = @( { New-FontPage 'Remove fonts' $removable } )
+        RemoveReview = { Get-RemoveFields $answers }
+    }
+
+    if (-not $operation) {
+        return
+    }
+
+    if ($operation -eq 'remove') {
+        Write-Heading 'Remove fonts'
+        Remove-Fonts $answers
+    } else {
+        Write-Heading 'Fonts'
+        Install-Fonts $answers
+    }
 }
