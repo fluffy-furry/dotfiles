@@ -3,12 +3,14 @@ set -euo pipefail
 
 source "$(CDPATH= cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)/../lib/setup.sh"
 source "$LIB_DIR/profiles.sh"
+source "$LIB_DIR/state.sh"
 
 PROFILE_TOOL=ida
-REMOVE_TITLE='Take IDA off PATH'
+REMOVE_TITLE='Remove from PATH & app list'
 MODE=menu
+ADD_LIBRARIES=true
 ADD_PATH=false
-PACKAGES=(libxcb-cursor0 qtwayland5)
+ADD_APP=false
 
 profile::block() {
     BLOCK='export PATH="$PATH:$HOME/idapro-9.0"'
@@ -19,18 +21,21 @@ profile::is_personal() {
 }
 
 ida::usage() {
-    cli::usage './scripts/fix_ida_pro_9_0.sh [options]' 'Install the libraries IDA Pro 9.0 needs.' \
-        '--path' 'also add ~/idapro-9.0 to PATH' \
-        '--remove' 'take IDA off PATH' \
-        '--yes' 'do not ask' \
-        '--status' 'check the current setup'
+    cli::usage './scripts/fix_ida_pro_9_0.sh [options]' 'Set up IDA Pro 9.0.' \
+        '--path' 'add ~/idapro-9.0 to PATH' \
+        '--app' 'add IDA to the app list' \
+        '--remove' 'undo --path and --app' \
+        '--yes' 'skip the prompts' \
+        '--status' 'show the current setup'
 }
 
 ida::status() {
     local package count=0
 
+    packages::resolve ida
+
     for package in "${PACKAGES[@]}"; do
-        if packages::installed "$package"; then
+        if distro::installed "$package"; then
             count=$((count + 1))
         fi
     done
@@ -44,6 +49,72 @@ ida::status() {
     fi
 
     profile::print
+
+    if [[ -f "$APP_FILE" ]]; then
+        cli::detail "$APP_FILE: in the app list"
+    fi
+}
+
+ida::write_app() {
+    local icon="$IDA_DIR/appico.png" file
+
+    for file in "$IDA_DIR"/appico*.png; do
+        if [[ -f "$file" ]]; then
+            icon="$file"
+        fi
+    done
+
+    if [[ -f "$APP_FILE" ]] && ! state::created ida-app "$APP_FILE"; then
+        cli::detail "$APP_FILE is your own, so it stays as it is"
+
+        return
+    fi
+
+    mkdir -p -- "${APP_FILE%/*}"
+
+    # TryExec hides the entry while IDA is not there.
+    cat > "$APP_FILE" <<APP
+[Desktop Entry]
+Type=Application
+Name=IDA Pro 9.0
+GenericName=Disassembler
+Comment=Disassemble and debug programs
+TryExec=$IDA_DIR/ida
+Exec="$IDA_DIR/ida" %f
+Path=$IDA_DIR
+Icon=$icon
+Terminal=false
+Categories=Development;Debugger;
+APP
+
+    state::remember ida-app "$APP_FILE"
+    cli::success "$APP_FILE"
+
+    if [[ ! -x "$IDA_DIR/ida" ]]; then
+        cli::warn "IDA shows up once $IDA_DIR/ida exists."
+    fi
+}
+
+ida::remove_page() {
+    local -a FIELDS=()
+
+    profile::add_fields Edit managed
+
+    if [[ "$OWNS_APP" == true ]]; then
+        FIELDS+=(Delete "$APP_FILE")
+    fi
+
+    menu::confirm "$REMOVE_TITLE" "${FIELDS[@]}"
+}
+
+ida::remove() {
+    profile::remove
+
+    if [[ "$OWNS_APP" == true ]]; then
+        rm -f -- "$APP_FILE"
+        state::forget ida-app
+        cli::success "deleted $APP_FILE"
+    fi
 }
 
 ida::page() {
@@ -51,23 +122,40 @@ ida::page() {
     local -a FIELDS=()
 
     if (( step == 0 )); then
-        menu::page select 'Fix IDA Pro 9.0 libraries' "$MENU_INDEX" 'Libraries only' 'Libraries + ~/idapro-9.0 in PATH'
-        ADD_PATH=false
-
-        if (( MENU_INDEX == 1 )); then
-            ADD_PATH=true
+        if (( ${#MENU_CHECKED[@]} == 0 )); then
+            MENU_CHECKED=(1 0 0)
         fi
+
+        menu::page multi 'Set up IDA Pro 9.0' "$MENU_INDEX" \
+            'Install libraries' \
+            'Add to PATH' \
+            'Add to app list'
+
+        ADD_LIBRARIES=false
+        ADD_PATH=false
+        ADD_APP=false
+
+        (( ${MENU_CHECKED[0]:-0} == 0 )) || ADD_LIBRARIES=true
+        (( ${MENU_CHECKED[1]:-0} == 0 )) || ADD_PATH=true
+        (( ${MENU_CHECKED[2]:-0} == 0 )) || ADD_APP=true
 
         return
     fi
 
-    FIELDS+=(Packages "${PACKAGES[*]}")
+    if [[ "$ADD_LIBRARIES" == true ]]; then
+        packages::resolve ida
+        FIELDS+=(Packages "${PACKAGES[*]}")
+    fi
 
     if [[ "$ADD_PATH" == true ]]; then
         profile::add_fields Edit absent
     fi
 
-    menu::confirm 'Fix IDA Pro 9.0 libraries' "${FIELDS[@]}"
+    if [[ "$ADD_APP" == true ]]; then
+        FIELDS+=(App "$APP_FILE")
+    fi
+
+    menu::confirm 'Set up IDA Pro 9.0' "${FIELDS[@]}"
 }
 
 main() {
@@ -89,6 +177,15 @@ main() {
 
     profile::scan
 
+    IDA_DIR="$HOME/idapro-9.0"
+    APP_FILE="$HOME/.local/share/applications/ida-pro-9.0.desktop"
+    OWNS_APP=false
+
+    if state::created ida-app "$APP_FILE"; then
+        OWNS_APP=true
+        CAN_REMOVE=true
+    fi
+
     if (( $# )); then
         MODE=review
     fi
@@ -102,6 +199,7 @@ main() {
             ;;
 
             --path) ADD_PATH=true ;;
+            --app) ADD_APP=true ;;
             --remove) OPERATION=remove ;;
             --yes) MODE=yes ;;
             *) cli::die "Unknown option: $1" ;;
@@ -116,28 +214,34 @@ main() {
         return
     fi
 
-    menu::wizard "$MODE" 'Fix IDA Pro 9.0 libraries' \
+    menu::wizard "$MODE" 'Set up IDA Pro 9.0' \
         Install ida::page 1 \
-        "$REMOVE_TITLE" profile::remove_page 0
+        "$REMOVE_TITLE" ida::remove_page 0
 
     cli::start 'IDA Pro 9.0'
 
     if [[ "$OPERATION" == remove ]]; then
-        profile::remove
+        ida::remove
 
         return
     fi
 
-    packages::require "${PACKAGES[@]}"
+    if [[ "$ADD_LIBRARIES" == true ]]; then
+        packages::require ida
 
-    if (( ${#MISSING[@]} == 0 )); then
-        cli::detail 'Libraries already installed'
+        if (( ${#MISSING[@]} == 0 )); then
+            cli::detail 'Libraries already installed'
+        fi
     fi
 
     if [[ "$ADD_PATH" == true ]]; then
         for index in "${!PROFILE_FILES[@]}"; do
             profile::install "$index"
         done
+    fi
+
+    if [[ "$ADD_APP" == true ]]; then
+        ida::write_app
     fi
 }
 

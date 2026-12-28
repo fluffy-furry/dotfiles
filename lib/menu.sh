@@ -7,6 +7,7 @@ source "${BASH_SOURCE[0]%/*}/screen.sh"
 
 MENU_INDEX=0
 MENU_ACTION=''
+MENU_NEXT_LABEL=next
 MENU_BACK_LABEL=back
 MENU_NOTE=''
 MENU_SWITCH=''
@@ -215,7 +216,7 @@ menu::draw_page() {
         ;;
 
         multi)
-            hints="Space check   A all${MENU_SWITCH:+   S $MENU_SWITCH}   Enter next   Esc $MENU_BACK_LABEL"
+            hints="Space check   A all${MENU_SWITCH:+   S $MENU_SWITCH}   Enter $MENU_NEXT_LABEL   Esc $MENU_BACK_LABEL"
             screen::row '1;33' "  ${warning:-$(menu::count_checked "$count") checked}" 90 "  $(cli::tidy "$MENU_NOTE")"
         ;;
 

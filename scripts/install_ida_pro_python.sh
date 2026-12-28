@@ -11,12 +11,12 @@ VERBOSE=false
 
 ida::usage() {
     cli::usage './scripts/install_ida_pro_python.sh [options] [version]' \
-        'Build Python with pyenv and point IDA Pro at it. The default is the latest Python 3.' \
-        '--ida-dir DIR' 'use this IDA folder' \
-        '--rebuild' 'build again and keep the old build' \
-        '-v, --verbose' 'show the build output' \
+        'Build Python for IDA Pro. Defaults to the latest Python 3.' \
+        '--ida-dir DIR' 'IDA folder' \
+        '--rebuild' 'build again, keep the old build' \
+        '-v, --verbose' 'show build output' \
         '--remove' 'remove a build' \
-        '--yes' 'do not ask' \
+        '--yes' 'skip the prompts' \
         '--status' 'list builds'
 }
 

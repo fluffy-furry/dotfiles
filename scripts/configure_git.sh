@@ -26,13 +26,13 @@ CHOICES=()
 CHOICE_NOTES=()
 
 git::usage() {
-    cli::usage './scripts/configure_git.sh [options]' 'Sign Git commits with GPG and set your name and email.' \
-        '--key ID' 'sign with this key' \
-        '--email EMAIL' 'set user.email' \
-        '--name NAME' 'set user.name' \
-        '--remove' 'remove the signing, name and email settings' \
-        '--yes' 'do not ask' \
-        '--status' 'check the current setup'
+    cli::usage './scripts/configure_git.sh [options]' 'Set up Git signing, name and email.' \
+        '--key ID' 'signing key' \
+        '--email EMAIL' 'commit email' \
+        '--name NAME' 'commit name' \
+        '--remove' 'remove all of these settings' \
+        '--yes' 'skip the prompts' \
+        '--status' 'show the current setup'
 }
 
 git::get() {
@@ -307,13 +307,13 @@ git::confirm_page() {
     if [[ -n "$KEY" ]]; then
         fields+=(Key "$KEY" Owner "${KEY_OWNERS[KEY_INDEX]}" Sign 'every commit')
     else
-        fields+=(Key 'none yet, so commits stay unsigned')
+        fields+=(Key none)
     fi
 
     fields+=(Email "${email:-not set}" Name "${name:-not set}")
 
     if [[ -n "$KEY" && -n "$email" && " ${KEY_EMAILS[KEY_INDEX],,}" != *" ${email,,} "* ]]; then
-        fields+=(Note 'GitHub shows Unverified: email not on key')
+        fields+=(Note 'email not on key, GitHub shows Unverified')
     fi
 
     MENU_ACCEPT=Apply menu::confirm 'Set up Git signing & identity' "${fields[@]}"
@@ -370,22 +370,13 @@ git::status() {
 # GPG has to be there before its keys can be listed, so this runs ahead of the other pages.
 git::install_packages() {
     local mode=review
+    local -a needed=()
 
-    MISSING=()
+    command -v git >/dev/null 2>&1 || needed+=(git)
+    command -v gpg >/dev/null 2>&1 || needed+=(gpg)
+    (( ${#needed[@]} )) || return 0
 
-    if ! command -v git >/dev/null 2>&1; then
-        MISSING+=(git)
-    fi
-
-    if ! command -v gpg >/dev/null 2>&1; then
-        if command -v dnf >/dev/null 2>&1; then
-            MISSING+=(gnupg2)
-        else
-            MISSING+=(gnupg)
-        fi
-    fi
-
-    (( ${#MISSING[@]} )) || return 0
+    packages::find_missing "${needed[@]}"
 
     if [[ "$MODE" == yes ]]; then
         mode=yes

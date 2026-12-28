@@ -15,38 +15,29 @@ PRODUCT=''
 STARTUP=true
 DELETE_DATA=false
 
-REPO_URL=https://download.docker.com/linux
+DOCKER_REPOSITORY_URL=https://download.docker.com/linux
 DESKTOP_URL=https://desktop.docker.com/linux/main/amd64
 
-APT_KEY=/etc/apt/keyrings/docker.asc
-APT_SOURCE=/etc/apt/sources.list.d/docker.sources
-DNF_SOURCE=/etc/yum.repos.d/docker-ce.repo
-
-ENGINE_PACKAGES=(docker-ce docker-ce-cli containerd.io docker-buildx-plugin docker-compose-plugin)
-
-# Desktop needs the command line tools too, so they stay until both products are gone.
-ENGINE_ONLY_PACKAGES=(docker-ce docker-ce-rootless-extras containerd.io)
-SHARED_PACKAGES=(docker-ce-cli docker-buildx-plugin docker-compose-plugin docker-model-plugin)
-
-APT_CONFLICTS=(
-    docker.io docker-compose docker-compose-v2 docker-doc docker-buildx
-    podman-docker containerd runc
-)
-DNF_CONFLICTS=(
-    docker docker-client docker-client-latest docker-common docker-latest
-    docker-latest-logrotate docker-logrotate docker-selinux
-    docker-engine-selinux docker-engine
-)
+# distro::docker fills these in. DOCKER_SHARED is what Desktop needs too, so it stays until both are gone.
+DOCKER_ORIGIN=docker.com
+DOCKER_REPOSITORY=''
+DOCKER_ENGINE=()
+DOCKER_ENGINE_ONLY=()
+DOCKER_SHARED=()
+DOCKER_CONFLICTS=()
+DOCKER_DESKTOP_FILE=''
+DOCKER_KEY_FINGERPRINT=''
+distro::docker
 
 docker::usage() {
     cli::usage './scripts/install_docker.sh [options]' 'Install Docker Engine or Docker Desktop.' \
-        '--engine' 'install Docker Engine (default)' \
-        '--desktop' 'install Docker Desktop' \
-        '--no-startup' 'do not start Docker by itself' \
-        '--remove' 'uninstall, but keep images and volumes' \
-        '--delete-data' 'with --remove, delete images and volumes too' \
-        '--yes' 'do not ask' \
-        '--status' 'check the current setup'
+        '--engine' 'Docker Engine (default)' \
+        '--desktop' 'Docker Desktop' \
+        '--no-startup' 'do not start at boot or sign-in' \
+        '--remove' 'uninstall, keep images and volumes' \
+        '--delete-data' 'with --remove, delete them too' \
+        '--yes' 'skip the prompts' \
+        '--status' 'show the current setup'
 }
 
 docker::scan() {
@@ -54,11 +45,11 @@ docker::scan() {
     ENGINE=false
     DESKTOP=false
 
-    if packages::installed docker-ce; then
+    if distro::has "${DOCKER_ENGINE[0]:-docker-ce}"; then
         ENGINE=true
     fi
 
-    if packages::installed docker-desktop; then
+    if distro::has docker-desktop; then
         DESKTOP=true
     fi
 
@@ -98,77 +89,29 @@ docker::status() {
             startup=yes
         fi
 
-        cli::detail "Engine starts with the computer: $startup"
+        cli::detail "Engine starts at boot: $startup"
     fi
-}
-
-docker::find_distro() {
-    local ID='' ID_LIKE='' VERSION_CODENAME='' UBUNTU_CODENAME='' DEBIAN_CODENAME=''
-
-    # shellcheck disable=SC1091
-    source /etc/os-release
-
-    # Mint and similar systems name the Ubuntu or Debian release they are built on.
-    if [[ "$ID" == ubuntu || -n "$UBUNTU_CODENAME" ]]; then
-        DISTRO=ubuntu
-        SUITE="${UBUNTU_CODENAME:-$VERSION_CODENAME}"
-    elif [[ "$ID" == raspbian ]]; then
-        DISTRO=raspbian
-        SUITE="$VERSION_CODENAME"
-    elif [[ "$ID" == debian || -n "$DEBIAN_CODENAME" ]]; then
-        DISTRO=debian
-        SUITE="${DEBIAN_CODENAME:-$VERSION_CODENAME}"
-    elif [[ "$ID" == fedora || "$ID" == rhel || "$ID" == centos ]]; then
-        DISTRO="$ID"
-    elif [[ " $ID_LIKE " == *' rhel '* || " $ID_LIKE " == *' centos '* ]]; then
-        # Rocky, Alma and Oracle Linux use the CentOS packages.
-        DISTRO=centos
-    else
-        cli::die "Docker has no packages for $ID. See https://docs.docker.com/engine/install/"
-    fi
-}
-
-docker::uses_dnf() {
-    [[ "$DISTRO" == fedora || "$DISTRO" == rhel || "$DISTRO" == centos ]]
 }
 
 docker::supports_desktop() {
-    [[ "$(uname -m)" == x86_64 && "$DISTRO" != centos ]]
+    [[ "$(uname -m)" == x86_64 && -n "$DOCKER_DESKTOP_FILE" ]]
 }
 
 docker::find_conflicts() {
     local package
-    local -a candidates=("${APT_CONFLICTS[@]}")
 
     CONFLICTS=()
 
-    if docker::uses_dnf; then
-        candidates=("${DNF_CONFLICTS[@]}")
-    fi
-
-    if [[ "$DISTRO" == rhel ]]; then
-        candidates+=(podman runc)
-    fi
-
-    for package in "${candidates[@]}"; do
-        if docker::has_package "$package"; then
+    for package in "${DOCKER_CONFLICTS[@]}"; do
+        if distro::has "$package"; then
             CONFLICTS+=("$package")
         fi
     done
 }
 
-# Match the exact name. Docker's own packages claim to provide some of the old names.
-docker::has_package() {
-    if docker::uses_dnf; then
-        rpm -q "$1" >/dev/null 2>&1
-    else
-        packages::installed "$1"
-    fi
-}
-
 docker::product_page() {
     local -a products=(engine) items=('Docker Engine')
-    local -a MENU_DETAILS=('runs in the background' 'app with a window, runs a VM')
+    local -a MENU_DETAILS=('' 'app, runs a VM')
 
     if docker::supports_desktop; then
         products+=(desktop)
@@ -180,11 +123,11 @@ docker::product_page() {
 }
 
 docker::startup_page() {
-    local title='Start Docker with the computer?'
+    local title='Start at boot?'
     local -a MENU_DETAILS=()
 
     if [[ "$PRODUCT" == desktop ]]; then
-        title='Start Docker when you sign in?'
+        title='Start at sign-in?'
     fi
 
     menu::page select "$title" "$MENU_INDEX" Yes No
@@ -197,12 +140,12 @@ docker::startup_page() {
 }
 
 docker::confirm_page() {
-    local name='Docker Engine' startup='with the computer' groups=docker
+    local name='Docker Engine' startup='at boot' groups=docker
     local -a fields=()
 
     if [[ "$PRODUCT" == desktop ]]; then
         name='Docker Desktop'
-        startup='when you sign in'
+        startup='at sign-in'
 
         if docker::needs_kvm_group; then
             groups='docker, kvm'
@@ -210,17 +153,17 @@ docker::confirm_page() {
     fi
 
     if [[ "$STARTUP" == false ]]; then
-        startup='only when you use it'
+        startup='when used'
     fi
 
-    fields+=(Install "$name" From docker.com Start "$startup" Groups "$USER_NAME joins $groups")
+    fields+=(Install "$name" From "$DOCKER_ORIGIN" Start "$startup" Groups "$USER_NAME joins $groups")
 
     if (( ${#CONFLICTS[@]} )); then
         fields+=(Remove "${CONFLICTS[*]}")
     fi
 
     if [[ "$PRODUCT" == desktop && ! -e /dev/kvm ]]; then
-        fields+=(Note 'Desktop needs virtualization, which is off')
+        fields+=(Note 'virtualization is off, Desktop needs it')
     fi
 
     menu::confirm 'Install Docker' "${fields[@]}"
@@ -246,7 +189,7 @@ docker::remove_product_page() {
 docker::remove_data_page() {
     local -a MENU_DETAILS=('' 'cannot be undone')
 
-    menu::page select 'Images, containers and volumes' "$MENU_INDEX" 'Keep them' 'Delete them'
+    menu::page select 'Images, containers and volumes' "$MENU_INDEX" Keep Delete
 
     DELETE_DATA=false
 
@@ -276,7 +219,7 @@ docker::remove_confirm_page() {
     done
 
     if [[ "$DELETE_DATA" == true ]]; then
-        fields+=(Note 'Images, containers and volumes are lost for good.')
+        fields+=(Note 'cannot be undone')
     fi
 
     menu::confirm 'Remove Docker' "${fields[@]}"
@@ -300,88 +243,36 @@ docker::fetch() {
     curl -qfsSL --retry 3 --proto '=https' --proto-redir '=https' "$1"
 }
 
-docker::has_other_source() {
-    grep -Ersq --include='*.list' --include='*.sources' --exclude="${APT_SOURCE##*/}" \
-        '^[^#]*download\.docker\.com/linux' /etc/apt/sources.list /etc/apt/sources.list.d
+docker::fetch_key() {
+    local url="$1" file="$2" found
+
+    docker::fetch "$url" > "$file" || cli::die "Could not download Docker's key."
+
+    found="$(gpg --batch --show-keys --with-colons "$file" 2>/dev/null |
+        awk -F: '$1 == "pub" { main = 1 } $1 == "fpr" && main { print $10; main = 0 }')"
+
+    [[ "$found" == "$DOCKER_KEY_FINGERPRINT" ]] ||
+        cli::die "Docker's key has the wrong fingerprint. Nothing was installed from Docker."
 }
 
-docker::add_apt_source() {
-    # Two entries with different keys would break apt.
-    if docker::has_other_source; then
-        cli::detail "Docker's repository is already set up"
+docker::download() {
+    local label="$1" url="$2" file="$3" checksum="$4"
 
-        return
-    fi
-
-    # A release Docker does not know would make every later apt update fail.
-    docker::fetch "$REPO_URL/$DISTRO/dists/$SUITE/Release" > /dev/null ||
-        cli::die "Could not find Docker packages for $DISTRO $SUITE."
-
-    docker::fetch "$REPO_URL/$DISTRO/gpg" > "$TEMP_DIR/key" || cli::die "Could not download Docker's key."
-
-    cat > "$TEMP_DIR/source" <<SOURCE
-Types: deb
-URIs: $REPO_URL/$DISTRO
-Suites: $SUITE
-Components: stable
-Architectures: $(dpkg --print-architecture)
-Signed-By: $APT_KEY
-SOURCE
-
-    common::run_privileged install -D -m 0644 -- "$TEMP_DIR/key" "$APT_KEY"
-    common::run_privileged install -D -m 0644 -- "$TEMP_DIR/source" "$APT_SOURCE"
-
-    cli::success "$APT_SOURCE"
+    [[ "$checksum" =~ ^[0-9a-f]{64}$ ]] || cli::die "No checksum for $label."
+    common::download "$label" "$url" "$file" || cli::die "$label download failed."
+    [[ "$(state::hash < "$file")" == "$checksum" ]] || cli::die "$label checksum mismatch."
 }
 
-docker::add_dnf_source() {
-    docker::fetch "$REPO_URL/$DISTRO/docker-ce.repo" > "$TEMP_DIR/source" ||
-        cli::die "Could not download Docker's repository file."
-
-    common::run_privileged install -D -m 0644 -- "$TEMP_DIR/source" "$DNF_SOURCE"
-    cli::success "$DNF_SOURCE"
-}
-
-docker::add_source() {
-    if docker::uses_dnf; then
-        docker::add_dnf_source
-    else
-        docker::add_apt_source
-    fi
-}
-
-# RHEL has no pass package of its own, so Docker's guide takes it from EPEL.
-docker::install_pass() {
-    local release
-
-    release="$(rpm -E '%{rhel}')"
-
-    packages::sudo
-    cli::run 'CodeReady Builder repository' common::run_privileged subscription-manager repos \
-        --enable "codeready-builder-for-rhel-$release-$(uname -m)-rpms" || exit 1
-
-    cli::run 'EPEL repository' common::run_privileged dnf install -y \
-        "https://dl.fedoraproject.org/pub/epel/epel-release-latest-$release.noarch.rpm" || exit 1
-
-    packages::install pass
-}
-
-docker::install_file() {
-    if docker::uses_dnf; then
-        common::run_privileged dnf install -y "$1"
-    else
-        packages::apt_get update && packages::apt_get install -y "$1"
+docker::delete_file() {
+    if [[ -f "$1" ]]; then
+        common::run_privileged rm -f -- "$1"
+        cli::success "deleted $1"
     fi
 }
 
 docker::install_desktop() {
-    local file=docker-desktop-amd64.deb record="$STATE_DIR/docker-desktop-package"
+    local file="$DOCKER_DESKTOP_FILE" record="$STATE_DIR/docker-desktop-package"
     local checksum sums
-
-    case "$DISTRO" in
-        fedora) file=docker-desktop-x86_64.rpm ;;
-        rhel) file=docker-desktop-x86_64-rhel.rpm ;;
-    esac
 
     sums="$(docker::fetch "$DESKTOP_URL/checksums.txt")" || cli::die 'Could not download the Docker Desktop checksums.'
     checksum="$(awk -v name="*$file" '$2 == name { print $1 }' <<< "$sums")"
@@ -393,22 +284,15 @@ docker::install_desktop() {
         return
     fi
 
-    common::download 'Docker Desktop' "$DESKTOP_URL/$file" "$TEMP_DIR/$file" ||
-        cli::die 'Docker Desktop download failed.'
-
-    [[ "$(state::hash < "$TEMP_DIR/$file")" == "$checksum" ]] || cli::die 'Docker Desktop checksum mismatch.'
+    docker::download 'Docker Desktop' "$DESKTOP_URL/$file" "$TEMP_DIR/$file" "$checksum"
 
     # Desktop opens its terminal in gnome-terminal, which only GNOME is sure to have.
     if [[ "${XDG_CURRENT_DESKTOP:-}" != *GNOME* ]]; then
         packages::require gnome-terminal
     fi
 
-    if [[ "$DISTRO" == rhel ]] && ! command -v pass >/dev/null 2>&1; then
-        docker::install_pass
-    fi
-
     packages::sudo
-    cli::run 'Docker Desktop install' docker::install_file "$TEMP_DIR/$file" || exit 1
+    cli::run 'Docker Desktop install' distro::install_file "$TEMP_DIR/$file" || exit 1
     state::remember docker-desktop-package "$TEMP_DIR/$file"
 }
 
@@ -443,14 +327,14 @@ docker::set_engine_startup() {
     fi
 
     if [[ "$STARTUP" == true ]]; then
-        cli::run 'starts with the computer' \
+        cli::run 'starts at boot' \
             common::run_privileged systemctl enable --now containerd.service docker.service || exit 1
 
         return
     fi
 
     # The socket wakes Docker up on the first docker command.
-    cli::run 'does not start with the computer' \
+    cli::run 'does not start at boot' \
         common::run_privileged systemctl disable containerd.service docker.service || exit 1
 
     cli::run 'starts on the first docker command' \
@@ -463,11 +347,11 @@ docker::user_service() {
 }
 
 docker::set_desktop_startup() {
-    local action=enable label='starts when you sign in'
+    local action=enable label='starts at sign-in'
 
     if [[ "$STARTUP" == false ]]; then
         action=disable
-        label='does not start when you sign in'
+        label='does not start at sign-in'
     fi
 
     if docker::user_service "$action" docker-desktop.service >/dev/null 2>&1; then
@@ -484,20 +368,16 @@ docker::install() {
         packages::remove "${CONFLICTS[@]}"
     fi
 
-    packages::require ca-certificates curl
-
-    # Docker would otherwise pull in iptables-legacy, which newer Fedora kernels no longer support.
-    if [[ "$DISTRO" == fedora ]]; then
-        packages::require iptables-nft
-    fi
-
-    docker::add_source
+    packages::require ca-certificates curl gpg
+    distro::docker_add_repository
 
     if [[ "$PRODUCT" == engine ]]; then
-        packages::install "${ENGINE_PACKAGES[@]}"
+        distro::docker_before_engine
+        packages::install "${DOCKER_ENGINE[@]}"
         docker::join_group docker
         docker::set_engine_startup
     else
+        distro::docker_before_desktop
         docker::install_desktop
         docker::join_group docker
 
@@ -533,36 +413,19 @@ docker::find_removals() {
     fi
 
     if [[ "$PRODUCT" != desktop ]]; then
-        candidates+=("${ENGINE_ONLY_PACKAGES[@]}")
+        candidates+=("${DOCKER_ENGINE_ONLY[@]}")
         DATA_FOLDERS+=(/var/lib/docker /var/lib/containerd)
     fi
 
     if [[ "$REMOVE_ALL" == true ]]; then
-        candidates+=("${SHARED_PACKAGES[@]}")
+        candidates+=("${DOCKER_SHARED[@]}")
     fi
 
     for package in "${candidates[@]}"; do
-        if docker::has_package "$package"; then
+        if distro::has "$package"; then
             REMOVALS+=("$package")
         fi
     done
-}
-
-docker::remove_source() {
-    local file
-
-    for file in "$APT_SOURCE" "$DNF_SOURCE"; do
-        if [[ -f "$file" ]]; then
-            common::run_privileged rm -f -- "$file"
-            cli::success "deleted $file"
-        fi
-    done
-
-    # Another source file may still use the key.
-    if [[ -f "$APT_KEY" ]] && ! docker::has_other_source; then
-        common::run_privileged rm -f -- "$APT_KEY"
-        cli::success "deleted $APT_KEY"
-    fi
 }
 
 docker::leave_group() {
@@ -592,12 +455,14 @@ docker::remove() {
     if [[ "$PRODUCT" != desktop && -d /run/systemd/system ]]; then
         packages::sudo
 
-        # Stop the socket too, or it would start Docker again.
-        cli::run 'stopped Docker Engine' \
-            common::run_privileged systemctl stop docker.socket docker.service || exit 1
+        # Arch packages leave enabled services behind. The socket would also start Docker again.
+        cli::run 'stopped Docker Engine' common::run_privileged systemctl disable --now \
+            docker.socket docker.service containerd.service || exit 1
     fi
 
     packages::remove "${REMOVALS[@]}"
+
+    distro::docker_after_remove
 
     if [[ "$PRODUCT" != engine ]]; then
         state::forget docker-desktop-package
@@ -608,7 +473,7 @@ docker::remove() {
     fi
 
     if [[ "$REMOVE_ALL" == true ]]; then
-        docker::remove_source
+        distro::docker_remove_repository
         docker::leave_group
     fi
 
@@ -684,7 +549,7 @@ main() {
         return
     fi
 
-    docker::find_distro
+    (( ${#DOCKER_ENGINE[@]} )) || distro::unsupported
     docker::find_conflicts
 
     if [[ "$OPERATION" == remove || ( "$MODE" == menu && "$CAN_REMOVE" == true ) ]]; then
@@ -695,7 +560,7 @@ main() {
         PRODUCT="${PRODUCT:-engine}"
 
         if [[ "$PRODUCT" == desktop ]] && ! docker::supports_desktop; then
-            cli::die 'Docker Desktop needs x86-64 and Ubuntu, Debian, Fedora or RHEL.'
+            cli::die "Docker Desktop does not support $DISTRO_NAME on $(uname -m)."
         fi
     fi
 

@@ -4,6 +4,7 @@ LIB_DIR="$(CDPATH= cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 source "$LIB_DIR/cli.sh"
 source "$LIB_DIR/menu.sh"
 source "$LIB_DIR/packages.sh"
+source "$LIB_DIR/distro.sh"
 
 OPERATION=install
 CAN_REMOVE=false

@@ -23,7 +23,7 @@ launcher::register() {
 }
 
 launcher::group Shell
-launcher::register configure_zsh 'Set up Zsh history & completion'
+launcher::register configure_zsh 'Set up Zsh'
 launcher::register install_starship 'Install Starship prompt'
 launcher::register install_fonts 'Install fonts'
 
@@ -33,11 +33,12 @@ launcher::register install_docker 'Install Docker'
 launcher::register install_pyenv 'Install pyenv'
 
 launcher::group 'IDA Pro'
-launcher::register fix_ida_pro_9_0 'Fix IDA Pro 9.0 libraries'
+launcher::register fix_ida_pro_9_0 'Set up IDA Pro 9.0'
 launcher::register install_ida_pro_python 'Install Python for IDA Pro'
 
 launcher::group System
 launcher::register configure_tpm 'Set up TPM disk unlock'
+launcher::register configure_fingerprint 'Set up fingerprint for sudo'
 
 # Start every --status before reading any, so they run in parallel.
 launcher::refresh() {
@@ -182,8 +183,8 @@ main() {
 
         -h|--help)
             cli::usage './dotfiles.sh [options]' 'Set up a Linux machine.' \
-                '--status' 'check what is installed' \
-                '--list' 'show the scripts behind the menu'
+                '--status' 'show what is installed' \
+                '--list' 'list the scripts'
         ;;
 
         *) cli::die "Unknown option: $1" ;;

@@ -26,10 +26,10 @@ profile::is_personal() {
 starship::usage() {
     cli::usage './scripts/install_starship.sh [options]' 'Set up Starship in Zsh.' \
         '--flavor NAME' 'frappe (default), latte, macchiato or mocha' \
-        '--keep-config' 'keep your current Starship config' \
-        '--remove' 'remove what this script set up' \
-        '--yes' 'do not ask' \
-        '--status' 'check the current setup'
+        '--keep-config' 'keep the current config' \
+        '--remove' 'remove Starship' \
+        '--yes' 'skip the prompts' \
+        '--status' 'show the current setup'
 }
 
 starship::find_binary() {

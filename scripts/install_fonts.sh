@@ -18,13 +18,13 @@ declare -a FONT_SCOPES=()
 fonts::usage() {
     cli::usage './scripts/install_fonts.sh [options] [FONT...]' \
         'Install or remove fonts. Name fonts by ID, or use "all".' \
-        '--user' 'install for the current user (default)' \
-        '--system' 'install for all users' \
-        '--no-set-default' 'keep the current emoji font as the default' \
-        '--remove' 'remove the named fonts' \
-        '--yes' 'do not ask' \
-        '--status' 'check installed fonts' \
-        '--list' 'show font IDs'
+        '--user' 'only for you (default)' \
+        '--system' 'for all users' \
+        '--no-set-default' 'keep the current emoji font' \
+        '--remove' 'remove fonts' \
+        '--yes' 'skip the prompts' \
+        '--status' 'show installed fonts' \
+        '--list' 'list font IDs'
 }
 
 fonts::list() {
@@ -143,13 +143,7 @@ fonts::run_for_scope() {
 }
 
 fonts::require_tools() {
-    local xz=xz
-
-    if command -v apt-get >/dev/null 2>&1; then
-        xz=xz-utils
-    fi
-
-    packages::require curl fontconfig tar "$xz"
+    packages::require curl fontconfig tar xz findutils diffutils
 }
 
 # Check the family name, so a changed archive cannot install some other font.

@@ -8,9 +8,28 @@ PROFILE_TOOL=zsh
 REMOVE_TITLE='Remove Zsh settings'
 MODE=menu
 
+# To add a tweak, list it here and add its lines to profile::block.
+TWEAKS=(history completion)
+TWEAK_LABELS=('History' 'Completion')
+TWEAK_DETAILS=('1M lines, Ctrl+R search' 'Tab menu, ignores case')
+SELECTED=()
+
+zsh::selected() {
+    [[ " $1 " == *" $2 "* ]]
+}
+
+# OPTION is a list of tweaks. Without one, it is the block that older versions wrote.
 profile::block() {
-    IFS= read -r -d '' BLOCK <<'ZSH' || true
-HISTFILE="${HISTFILE:-${ZDOTDIR:-$HOME}/.zsh_history}"
+    local tweaks="$1"
+
+    if ! zsh::selected "$tweaks" history && ! zsh::selected "$tweaks" completion; then
+        tweaks="${TWEAKS[*]}"
+    fi
+
+    BLOCK=''
+
+    if zsh::selected "$tweaks" history; then
+        BLOCK+='HISTFILE="${HISTFILE:-${ZDOTDIR:-$HOME}/.zsh_history}"
 HISTSIZE=1000000
 SAVEHIST=1000000
 
@@ -20,21 +39,29 @@ if [[ ! -o SHARE_HISTORY && ! -o INC_APPEND_HISTORY_TIME ]]; then
     setopt INC_APPEND_HISTORY
 fi
 
-if (( ! ${+functions[compdef]} )); then
+'
+    fi
+
+    if zsh::selected "$tweaks" completion; then
+        BLOCK+='if (( ! ${+functions[compdef]} )); then
     autoload -Uz compinit
     compinit
 fi
 
 zmodload zsh/complist
-zstyle ':completion:*' menu select
-zstyle ':completion:*' matcher-list '' 'm:{a-zA-Z}={A-Za-z}'
+zstyle '"':completion:*'"' menu select
+zstyle '"':completion:*' matcher-list '' 'm:{a-zA-Z}={A-Za-z}'"'
 
-bindkey '^R' history-incremental-search-backward
+'
+    fi
+
+    if zsh::selected "$tweaks" history; then
+        BLOCK+="bindkey '^R' history-incremental-search-backward
 bindkey '^P' history-beginning-search-backward
-bindkey '^N' history-beginning-search-forward
-ZSH
+bindkey '^N' history-beginning-search-forward"
+    fi
 
-    BLOCK="${BLOCK%$'\n'}"
+    BLOCK="${BLOCK%$'\n\n'}"
 }
 
 profile::is_personal() {
@@ -42,10 +69,11 @@ profile::is_personal() {
 }
 
 zsh::usage() {
-    cli::usage './scripts/configure_zsh.sh [options]' 'Set up Zsh history and completion.' \
-        '--remove' 'remove these settings' \
-        '--yes' 'do not ask' \
-        '--status' 'check the current setup'
+    cli::usage './scripts/configure_zsh.sh [options] [TWEAK...]' \
+        "Set up Zsh. Tweaks: ${TWEAKS[*]}. The default is all of them." \
+        '--remove' 'remove the settings' \
+        '--yes' 'skip the prompts' \
+        '--status' 'show the current setup'
 }
 
 zsh::status() {
@@ -58,13 +86,46 @@ zsh::status() {
     profile::print
 }
 
+# Check everything at first, or what is already set up when updating.
+zsh::check_defaults() {
+    MENU_CHECKED=(1 1)
+
+    if [[ "${PROFILE_STATES[0]}" == managed ]]; then
+        profile::read "$ZSHRC"
+        MENU_CHECKED=(0 0)
+
+        [[ "$CONTENT" != *'SAVEHIST=1000000'* ]] || MENU_CHECKED[0]=1
+        [[ "$CONTENT" != *'zmodload zsh/complist'* ]] || MENU_CHECKED[1]=1
+    fi
+}
+
 zsh::page() {
-    menu::confirm 'Set up Zsh history & completion' \
-        Edit "$ZSHRC" \
-        History '1,000,000 lines' \
-        Tab 'menu, ignores case' \
-        Ctrl+R 'search' \
-        Ctrl+P/N 'previous / next match'
+    local index
+    local MENU_NEXT_LABEL=install MENU_NOTE="$ZSHRC"
+    local -a MENU_DETAILS=("${TWEAK_DETAILS[@]}")
+
+    if [[ "$MODE" != menu ]]; then
+        menu::confirm 'Set up Zsh' Edit "$ZSHRC" Tweaks "${SELECTED[*]}"
+
+        return
+    fi
+
+    if (( ${#MENU_CHECKED[@]} == 0 )); then
+        zsh::check_defaults
+    fi
+
+    menu::page multi 'Set up Zsh' "$MENU_INDEX" "${TWEAK_LABELS[@]}"
+    [[ "$MENU_ACTION" == next ]] || return 0
+
+    SELECTED=()
+
+    for index in "${!TWEAKS[@]}"; do
+        if [[ "${MENU_CHECKED[index]:-0}" == 1 ]]; then
+            SELECTED+=("${TWEAKS[index]}")
+        fi
+    done
+
+    MENU_ACTION=apply
 }
 
 main() {
@@ -97,7 +158,16 @@ main() {
                 fi
             ;;
 
-            *) cli::die "Unknown option: $1" ;;
+            -*) cli::die "Unknown option: $1" ;;
+
+            *)
+                zsh::selected "${TWEAKS[*]}" "$1" || cli::die "Unknown tweak: $1"
+                SELECTED+=("$1")
+
+                if [[ "$MODE" == menu ]]; then
+                    MODE=review
+                fi
+            ;;
         esac
 
         shift
@@ -109,7 +179,11 @@ main() {
         return
     fi
 
-    menu::wizard "$MODE" 'Set up Zsh history & completion' \
+    if (( ${#SELECTED[@]} == 0 )); then
+        SELECTED=("${TWEAKS[@]}")
+    fi
+
+    menu::wizard "$MODE" 'Set up Zsh' \
         Update zsh::page 0 \
         Remove profile::remove_page 0
 
@@ -122,7 +196,7 @@ main() {
     fi
 
     packages::require zsh
-    profile::install 0
+    profile::install 0 "${SELECTED[*]}"
     profile::finish
 }
 

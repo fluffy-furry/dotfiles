@@ -10,14 +10,6 @@ MODE=menu
 ALL_SHELLS=false
 BASH_LOGIN_FILE=''
 
-# https://github.com/pyenv/pyenv/wiki#suggested-build-environment
-PACKAGES=(
-    make build-essential libssl-dev zlib1g-dev libbz2-dev libreadline-dev
-    libsqlite3-dev curl git libncurses-dev xz-utils tk-dev
-    libxml2-dev libxmlsec1-dev libffi-dev liblzma-dev libzstd-dev
-    pkg-config libgdbm-dev libgdbm-compat-dev uuid-dev
-)
-
 # Options are a shell name, plus "-login" for login files or "-venv" for pyenv-virtualenv.
 profile::block() {
     local option="$1" shell="${1%%-*}"
@@ -51,10 +43,10 @@ profile::is_personal() {
 
 pyenv::usage() {
     cli::usage './scripts/install_pyenv.sh [options]' 'Install or update pyenv.' \
-        '--all-shells' 'set up Bash and Zsh even if you only use one' \
-        '--remove' 'remove pyenv from your shell files' \
-        '--yes' 'do not ask' \
-        '--status' 'check the current setup'
+        '--all-shells' 'set up both Bash and Zsh' \
+        '--remove' 'remove from shell files' \
+        '--yes' 'skip the prompts' \
+        '--status' 'show the current setup'
 }
 
 pyenv::find_profiles() {
@@ -116,7 +108,7 @@ pyenv::page() {
     local -a fields=(Folder "$PYENV_DIR")
 
     pyenv::find_shell_files
-    packages::find_missing "${PACKAGES[@]}"
+    packages::find_missing python-build
 
     if (( ${#MISSING[@]} )); then
         fields+=(Packages "${#MISSING[@]} to install")
@@ -145,7 +137,7 @@ pyenv::update() {
 pyenv::install() {
     local foreign
 
-    packages::require "${PACKAGES[@]}"
+    packages::require python-build
 
     if [[ ! -e "$PYENV_DIR" ]]; then
         cli::run pyenv pyenv::download || exit 1

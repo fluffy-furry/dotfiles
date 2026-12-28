@@ -1,5 +1,9 @@
 #!/usr/bin/env bash
 
+# Scripts ask for packages by a shared name. Each file in lib/distros turns it into real ones.
+
+DISTRO_INSTALL_HINT=''
+
 # Ask for the password up front, because a spinner would hide sudo's prompt.
 packages::sudo() {
     if (( EUID != 0 )) && ! sudo -n true 2>/dev/null; then
@@ -7,16 +11,31 @@ packages::sudo() {
     fi
 }
 
-packages::apt_get() {
-    # Unattended upgrades may hold the lock for a while.
-    common::run_privileged env DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=l \
-        apt-get -o DPkg::Lock::Timeout=120 "$@"
+# Set PACKAGES to the real names.
+packages::resolve() {
+    local name
+    local -a names=()
+
+    PACKAGES=()
+
+    for name in "$@"; do
+        read -r -a names <<< "$(distro::package_names "$name")"
+        PACKAGES+=("${names[@]}")
+    done
 }
 
-packages::apt_install() {
-    packages::apt_get update && packages::apt_get install -y "$@"
+packages::find_missing() {
+    local package
+
+    packages::resolve "$@"
+    MISSING=()
+
+    for package in "${PACKAGES[@]}"; do
+        distro::installed "$package" || MISSING+=("$package")
+    done
 }
 
+# These two take real names.
 packages::install() {
     local label="$*"
 
@@ -24,36 +43,19 @@ packages::install() {
         label="$# packages"
     fi
 
+    distro::before_install
     packages::sudo
 
-    if command -v apt-get >/dev/null 2>&1; then
-        cli::run "$label" packages::apt_install "$@" || exit 1
-    elif command -v dnf >/dev/null 2>&1; then
-        cli::run "$label" common::run_privileged dnf install -y "$@" || exit 1
-    else
-        cli::die "Install these first: $*"
+    if ! cli::run "$label" distro::install "$@"; then
+        [[ -z "$DISTRO_INSTALL_HINT" ]] || cli::detail "$DISTRO_INSTALL_HINT"
+
+        exit 1
     fi
 }
 
-packages::installed() {
-    local package="$1" state
-
-    if command -v dpkg-query >/dev/null 2>&1; then
-        state="$(dpkg-query -W -f='${db:Status-Status}' "$package" 2>/dev/null || true)"
-        [[ "$state" == installed ]]
-    else
-        rpm -q --whatprovides "$package" >/dev/null 2>&1
-    fi
-}
-
-packages::find_missing() {
-    local package
-
-    MISSING=()
-
-    for package in "$@"; do
-        packages::installed "$package" || MISSING+=("$package")
-    done
+packages::remove() {
+    packages::sudo
+    cli::run "removed $*" distro::remove "$@" || exit 1
 }
 
 packages::require() {
@@ -61,15 +63,5 @@ packages::require() {
 
     if (( ${#MISSING[@]} )); then
         packages::install "${MISSING[@]}"
-    fi
-}
-
-packages::remove() {
-    packages::sudo
-
-    if command -v apt-get >/dev/null 2>&1; then
-        cli::run "removed $*" packages::apt_get remove -y "$@" || exit 1
-    else
-        cli::run "removed $*" common::run_privileged dnf remove -y "$@" || exit 1
     fi
 }

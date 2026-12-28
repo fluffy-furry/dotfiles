@@ -219,7 +219,9 @@ profile::finish() {
 
     if [[ "$login_shell" == */zsh ]]; then
         cli::detail 'Restart your shell.'
-    else
+    elif command -v chsh >/dev/null 2>&1; then
         cli::detail "To make Zsh your login shell: chsh -s $(command -v zsh)"
+    else
+        cli::detail "To make Zsh your login shell: sudo usermod -s $(command -v zsh) $(id -un)"
     fi
 }

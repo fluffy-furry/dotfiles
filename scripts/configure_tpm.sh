@@ -14,6 +14,7 @@ CRYPTTAB_CHANGED=false
 DRACUT_MODULES=()
 BOOT_IMAGES=()
 BOOT_KERNELS=()
+BOOT_VMLINUZ=()
 MODE=menu
 APPROVED=false
 DEVICE=''
@@ -44,11 +45,11 @@ tpm::cleanup() {
 
 tpm::usage() {
     cli::usage './scripts/configure_tpm.sh [options]' 'Unlock a LUKS2 disk with the TPM at boot. Needs dracut.' \
-        '--device DEVICE' 'use this LUKS2 disk' \
-        '--pcr7' 'unlock only if Secure Boot is unchanged (default)' \
-        '--any-boot' 'unlock on every boot, even from a USB stick' \
-        '--yes' 'ask only for the disk passphrase' \
-        '--status' 'check the current setup'
+        '--device DEVICE' 'LUKS2 disk to unlock' \
+        '--pcr7' 'require unchanged Secure Boot (default)' \
+        '--any-boot' 'any boot, including USB sticks' \
+        '--yes' 'ask only for the passphrase' \
+        '--status' 'show the current setup'
 }
 
 tpm::describe_device() {
@@ -155,31 +156,13 @@ tpm::crypttab() {
     fi
 }
 
-tpm::install_packages() {
-    local transport
-    local -a packages=(tpm2-tools cryptsetup)
-
-    if command -v apt-get >/dev/null 2>&1; then
-        # This package has its ABI version in the name, such as libtss2-tcti-device0t64.
-        transport="$(apt-cache pkgnames libtss2-tcti-device | sort | head -n 1)"
-
-        if [[ -n "$transport" ]]; then
-            packages+=("$transport")
-        fi
-
-        # Older releases ship this inside the systemd package.
-        if [[ -n "$(apt-cache pkgnames systemd-cryptsetup)" ]]; then
-            packages+=(systemd-cryptsetup)
-        fi
-    else
-        packages+=(tpm2-tss systemd-cryptsetup)
-    fi
-
-    packages::require "${packages[@]}"
-}
-
 tpm::check_requirements() {
     local command_name
+
+    # systemd-cryptenroll first shipped in systemd 248.
+    if (( $(systemctl --version | awk 'NR == 1 { print int($2) }') < 248 )); then
+        cli::die 'TPM unlock needs systemd 248 or newer. Nothing was changed.'
+    fi
 
     # Check the machine first, so nothing gets installed where this cannot work.
     compgen -G '/dev/tpmrm*' >/dev/null || cli::die 'No TPM 2.0 found. Check your firmware settings.'
@@ -189,7 +172,8 @@ tpm::check_requirements() {
         cli::die 'No LUKS disks found.'
     fi
 
-    tpm::install_packages
+    tpm::check_generator
+    packages::require tpm diffutils
 
     for command_name in blkid lsblk readlink flock cryptsetup systemd-cryptenroll tpm2; do
         command -v "$command_name" >/dev/null 2>&1 || cli::die "Missing command: $command_name"
@@ -263,7 +247,7 @@ tpm::check_dracut_modules() {
 
 tpm::find_boot_images() {
     local boot_dir="$1" modules_dir="$2" running_kernel="$3" efi_dir="${4:-/efi}"
-    local image filename kernel modules module_dir owner mode
+    local image filename kernel label modules module_dir owner mode
     local -A seen=()
 
     for image in "$boot_dir"/EFI/Linux/*.efi "$boot_dir"/efi/EFI/Linux/*.efi "$efi_dir"/EFI/Linux/*.efi; do
@@ -272,6 +256,7 @@ tpm::find_boot_images() {
 
     BOOT_IMAGES=()
     BOOT_KERNELS=()
+    BOOT_VMLINUZ=()
 
     for image in "$boot_dir"/initrd.img-* "$boot_dir"/initramfs-*.img; do
         [[ -e "$image" || -L "$image" ]] || continue
@@ -286,6 +271,17 @@ tpm::find_boot_images() {
             ;;
         esac
 
+        label="$kernel"
+
+        # Arch names boot files after the package, such as "linux", instead of the version.
+        if [[ ! -d "$modules_dir/$kernel" ]]; then
+            for module_dir in "$modules_dir"/*; do
+                if [[ -f "$module_dir/pkgbase" && "$(< "$module_dir/pkgbase")" == "$label" ]]; then
+                    kernel="${module_dir##*/}"
+                fi
+            done
+        fi
+
         [[ "$kernel" =~ ^[a-zA-Z0-9._+-]+$ && "$kernel" != 0-rescue-* && -d "$modules_dir/$kernel" ]] || continue
         [[ -f "$image" && -s "$image" && ! -L "$image" ]] || cli::die "$image is empty or not a regular file."
         read -r owner mode < <(stat -c '%u %a' -- "$image") || cli::die "Could not inspect $image."
@@ -299,6 +295,7 @@ tpm::find_boot_images() {
 
         seen["$kernel"]=true
         BOOT_KERNELS+=("$kernel")
+        BOOT_VMLINUZ+=("vmlinuz-$label")
         BOOT_IMAGES+=("$image")
     done
 
@@ -329,7 +326,7 @@ tpm::check_boot_references() {
     (( ${#configs[@]} )) || cli::die 'No GRUB or boot loader entries found in /boot.'
 
     for index in "${!BOOT_IMAGES[@]}"; do
-        if ! awk -v kernel="${BOOT_KERNELS[index]}" -v image="${BOOT_IMAGES[index]##*/}" -v uuid="$uuid" '
+        if ! awk -v vmlinuz="${BOOT_VMLINUZ[index]}" -v image="${BOOT_IMAGES[index]##*/}" -v uuid="$uuid" '
             function finish_entry() {
                 if (active && !found) invalid = 1
                 active = found = 0
@@ -341,7 +338,7 @@ tpm::check_boot_references() {
                 finish_entry()
                 path = $2
                 sub(/^.*\//, "", path)
-                if (path != "vmlinuz-" kernel) next
+                if (path != vmlinuz) next
                 seen = active = 1
 
                 for (i = 3; i <= NF; i++) {
@@ -500,7 +497,6 @@ tpm::check_dracut_config() {
 }
 
 tpm::inspect_boot() {
-    tpm::check_generator
     tpm::needs_initramfs "$UUID" || return 0
 
     NEEDS_BOOT_IMAGES=true
@@ -528,11 +524,13 @@ tpm::recheck() {
 }
 
 tpm::key_page() {
-    local -a choices=(pcr7 any) labels=('Only if Secure Boot is unchanged' 'On every boot, even from a USB stick')
+    local -a choices=(pcr7 any) labels=('Secure Boot unchanged' 'Any boot')
+    local -a MENU_DETAILS=('' 'USB sticks too')
 
     if [[ "$HAS_KEY" == true ]]; then
         choices=(keep "${choices[@]}")
-        labels=('Keep the current TPM key' "${labels[@]}")
+        labels=('Keep current key' "${labels[@]}")
+        MENU_DETAILS=('' "${MENU_DETAILS[@]}")
     fi
 
     menu::page select 'Unlock the disk' "$MENU_INDEX" "${labels[@]}"
@@ -550,9 +548,9 @@ tpm::confirm_page() {
     local -a files=() fields=(Disk "$(tpm::describe_device "$DEVICE")")
 
     case "$POLICY" in
-        keep) fields+=(Unlock 'with the current TPM key') ;;
-        any) fields+=(Unlock 'on every boot') ;;
-        *) fields+=(Unlock 'only if Secure Boot is unchanged') ;;
+        keep) fields+=(Unlock 'current TPM key') ;;
+        any) fields+=(Unlock 'any boot, USB sticks too') ;;
+        *) fields+=(Unlock 'Secure Boot unchanged') ;;
     esac
 
     if [[ "$CRYPTTAB_CHANGED" == true ]]; then
