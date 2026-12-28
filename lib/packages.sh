@@ -46,7 +46,6 @@ packages::installed() {
     fi
 }
 
-# Set MISSING to the packages that still need installing.
 packages::find_missing() {
     local package
 
@@ -62,5 +61,15 @@ packages::require() {
 
     if (( ${#MISSING[@]} )); then
         packages::install "${MISSING[@]}"
+    fi
+}
+
+packages::remove() {
+    packages::sudo
+
+    if command -v apt-get >/dev/null 2>&1; then
+        cli::run "removed $*" packages::apt_get remove -y "$@" || exit 1
+    else
+        cli::run "removed $*" common::run_privileged dnf remove -y "$@" || exit 1
     fi
 }

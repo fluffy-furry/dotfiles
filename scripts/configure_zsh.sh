@@ -59,7 +59,7 @@ zsh::status() {
 }
 
 zsh::page() {
-    menu::confirm 'Zsh history + completion' \
+    menu::confirm 'Set up Zsh history & completion' \
         Edit "$ZSHRC" \
         History '1,000,000 lines' \
         Tab 'menu, ignores case' \
@@ -109,7 +109,7 @@ main() {
         return
     fi
 
-    menu::wizard "$MODE" 'Zsh history + completion' \
+    menu::wizard "$MODE" 'Set up Zsh history & completion' \
         Update zsh::page 0 \
         Remove profile::remove_page 0
 

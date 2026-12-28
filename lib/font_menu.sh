@@ -1,6 +1,5 @@
 #!/usr/bin/env bash
 
-# Keep the scopes that apply: any for installing, or the ones with fonts for removing.
 fonts::find_scopes() {
     local scope
 

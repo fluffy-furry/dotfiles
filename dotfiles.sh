@@ -9,22 +9,37 @@ TOOLS=()
 TITLES=()
 MENU_DETAILS=()
 MENU_STATES=()
+MENU_GROUPS=()
 MENU_TICKER='FLUFFY PRESENTS DOTFILES FOR LINUX        GREETZ TO  RAZOR 1911  FAIRLIGHT  PARADOX  CORE  TMG  ORION        '
+
+# Puts a heading above the next script that is registered.
+launcher::group() {
+    MENU_GROUPS[${#TOOLS[@]}]="$1"
+}
 
 launcher::register() {
     TOOLS+=("$ROOT/scripts/$1.sh")
     TITLES+=("$2")
 }
 
-launcher::register configure_zsh 'Zsh history + completion'
-launcher::register install_starship 'Starship'
-launcher::register install_fonts 'Fonts'
-launcher::register install_pyenv 'pyenv'
-launcher::register fix_ida_pro_9_0 'IDA Pro 9.0 libraries'
-launcher::register install_ida_pro_python 'Python for IDA Pro'
-launcher::register configure_tpm 'TPM disk unlock'
+launcher::group Shell
+launcher::register configure_zsh 'Set up Zsh history & completion'
+launcher::register install_starship 'Install Starship prompt'
+launcher::register install_fonts 'Install fonts'
 
-# Every script prints a short state on its first --status line. Ask them all at once.
+launcher::group Development
+launcher::register configure_git 'Set up Git signing & identity'
+launcher::register install_docker 'Install Docker'
+launcher::register install_pyenv 'Install pyenv'
+
+launcher::group 'IDA Pro'
+launcher::register fix_ida_pro_9_0 'Fix IDA Pro 9.0 libraries'
+launcher::register install_ida_pro_python 'Install Python for IDA Pro'
+
+launcher::group System
+launcher::register configure_tpm 'Set up TPM disk unlock'
+
+# Start every --status before reading any, so they run in parallel.
 launcher::refresh() {
     local index status
     local -a outputs=()
@@ -40,7 +55,7 @@ launcher::refresh() {
 
         MENU_DETAILS[index]=''
 
-        # The mark already says installed or not, so show only what it leaves out.
+        # The mark already says installed or not.
         case "$status" in
             'Not installed') MENU_STATES[index]=off ;;
             Installed) MENU_STATES[index]=on ;;
@@ -72,7 +87,7 @@ launcher::list() {
     local index
 
     for index in "${!TOOLS[@]}"; do
-        printf '%-26s %q\n' "${TITLES[index]}" "${TOOLS[index]}"
+        printf '%-32s %q\n' "${TITLES[index]}" "${TOOLS[index]}"
     done
 }
 
@@ -88,7 +103,6 @@ launcher::leave() {
     fi
 }
 
-# Keep a script's output on screen until the user has read it.
 launcher::pause() {
     LAUNCHER_SCREEN=false
 

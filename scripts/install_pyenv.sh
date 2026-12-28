@@ -94,7 +94,6 @@ pyenv::uses_shell() {
     esac
 }
 
-# Set SHELL_FILES to the indexes of the startup files to edit.
 pyenv::find_shell_files() {
     local index option
 
@@ -128,7 +127,7 @@ pyenv::page() {
         label=''
     done
 
-    menu::confirm pyenv "${fields[@]}"
+    menu::confirm 'Install pyenv' "${fields[@]}"
 }
 
 pyenv::download() {
@@ -224,7 +223,7 @@ main() {
         return
     fi
 
-    menu::wizard "$MODE" pyenv \
+    menu::wizard "$MODE" 'Install pyenv' \
         Update pyenv::page 0 \
         "$REMOVE_TITLE" profile::remove_page 0
 

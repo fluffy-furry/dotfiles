@@ -1,6 +1,5 @@
 #!/usr/bin/env bash
 
-# Print bytes as megabytes with one decimal.
 download::megabytes() {
     local bytes="$1"
 
@@ -77,7 +76,7 @@ download::meter() {
             continue
         fi
 
-        # A status above 128 is a timeout. Anything else is the end of the input.
+        # read returns more than 128 on a timeout.
         (( rc > 128 )) || break
 
         if (( total == 0 )); then

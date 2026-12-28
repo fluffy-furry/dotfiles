@@ -129,7 +129,7 @@ fonts::choose() {
 
     fonts::use_scope "${FONT_SCOPES[0]}"
 
-    menu::wizard "$MODE" Fonts \
+    menu::wizard "$MODE" 'Install fonts' \
         Install fonts::page 1 \
         Remove fonts::page 1
 }
@@ -162,7 +162,7 @@ fonts::verify() {
     [[ "$families" == *",${FONT_LABEL[$id]},"* ]] || cli::die "${file##*/} is not ${FONT_LABEL[$id]}."
 }
 
-# Download and check one family. Nothing is installed until every family has passed.
+# Nothing is installed until every family has passed.
 fonts::prepare() {
     local id="$1" file
     local asset="${FONT_ASSET[$id]}" stage="$TEMP_DIR/$id" archive
@@ -233,7 +233,6 @@ fonts::install_emoji_config() {
         return 0
     fi
 
-    # Keep a copy of a config that was edited by hand.
     fonts::run_for_scope install -D -m 0644 --backup=simple --suffix=.bak -- "$new" "$EMOJI_CONFIG"
 }
 

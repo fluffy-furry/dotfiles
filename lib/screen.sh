@@ -1,7 +1,5 @@
 #!/usr/bin/env bash
 
-# The full-screen box that every menu page is drawn in.
-
 SCREEN_OPEN=false
 SCREEN_COLOR=false
 SCREEN_RESIZED=false
@@ -91,7 +89,6 @@ screen::close() {
     if [[ "$mode" != keep ]]; then
         printf '\033[?25h\033[?1049l' >&2
 
-        # Start script output on a clean screen when it came from the launcher.
         if [[ "$UI_EMBEDDED" == true ]]; then
             printf '\033[H\033[2J' >&2
         fi
@@ -104,7 +101,6 @@ screen::close() {
     fi
 }
 
-# Start a new page. Callers add lines with screen::add, then call screen::draw.
 screen::begin() {
     local size
 
@@ -115,7 +111,6 @@ screen::begin() {
     [[ "$SCREEN_ROWS" =~ ^[1-9][0-9]*$ ]] || SCREEN_ROWS=24
     [[ "$SCREEN_COLUMNS" =~ ^[1-9][0-9]*$ ]] || SCREEN_COLUMNS=80
 
-    # Leave room for both sides and one spare column.
     SCREEN_INNER=$((SCREEN_COLUMNS - 3))
 
     if (( SCREEN_INNER > 63 )); then
@@ -129,7 +124,6 @@ screen::begin() {
     SCREEN_SCROLL=''
 }
 
-# Build one row from pairs of style and text, cut or padded to the inner width.
 screen::row() {
     local length=0 style text padding
 
@@ -200,7 +194,6 @@ screen::fit() {
     fi
 }
 
-# Repaint the whole screen from the top left corner, leaving the background to the terminal theme.
 screen::draw() {
     local title="$1" footer="$2" hints="$3"
     local body=${#SCREEN_BODY[@]}
@@ -225,7 +218,6 @@ screen::draw() {
         reset=$'\033[0m'
     fi
 
-    # Scroll to the focused line, or to where a review page asked to be.
     first=0
 
     if [[ -n "$SCREEN_SCROLL" ]]; then
@@ -259,7 +251,6 @@ screen::draw() {
     right_width=$((SCREEN_INNER - ${#title} - 4 - left_width))
     title_rule="${line:0:left_width}${accent}[$reset $title ${accent}]$reset$frame${line:0:right_width}"
 
-    # Center the box vertically.
     top=$(( (SCREEN_ROWS - view - chrome) / 2 ))
     SCREEN_BUFFER=$'\033[H'
 
@@ -309,7 +300,6 @@ screen::draw() {
     SCREEN_FOOTER_ROW=$((top + header + view + 2))
 }
 
-# Replace the footer line without repainting anything else.
 screen::draw_footer() {
     (( SCREEN_FOOTER_ROW > 0 )) || return 0
 

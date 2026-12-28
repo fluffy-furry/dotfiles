@@ -27,7 +27,6 @@ profile::read() {
     fi
 }
 
-# Split CONTENT around the lines from START to END into BEFORE and AFTER.
 profile::split() {
     local start="$1" end="$2" text=$'\n'"$CONTENT"$'\n'
 
@@ -186,7 +185,6 @@ profile::remove() {
         profile::read "$path"
         profile::find "${PROFILE_OPTIONS[index]}"
 
-        # Drop the blank line that separated the block from what came before.
         if [[ "$BEFORE" == *$'\n\n' ]]; then
             BEFORE="${BEFORE%$'\n'}"
         fi
@@ -196,7 +194,6 @@ profile::remove() {
     done
 }
 
-# Add a review line for every file in the given state.
 profile::add_fields() {
     local label="$1" state="$2" index
 

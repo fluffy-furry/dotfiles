@@ -144,7 +144,7 @@ starship::page() {
         fi
     fi
 
-    menu::confirm 'Starship' "${fields[@]}"
+    menu::confirm 'Install Starship prompt' "${fields[@]}"
 }
 
 starship::remove_page() {
@@ -165,7 +165,6 @@ starship::remove_page() {
     menu::confirm 'Remove Starship' "${FIELDS[@]}"
 }
 
-# Print the release target and its checksum.
 starship::release() {
     case "$(uname -m)" in
         x86_64) echo x86_64-unknown-linux-musl e37c84a07c3ed34da273934c2474380ddac1f1c67a6593051e8a938b04e3e168 ;;
@@ -195,7 +194,6 @@ starship::install_binary() {
     BINARY="$LOCAL_BINARY"
 }
 
-# Start from Starship's own preset, then switch the flavor, round the ends and add the hostname.
 starship::generate_config() {
     "$BINARY" preset catppuccin-powerline > "$TEMP_DIR/preset" ||
         cli::die 'This Starship has no Catppuccin preset. Update it first.'
@@ -332,7 +330,7 @@ main() {
         return
     fi
 
-    menu::wizard "$MODE" 'Starship' \
+    menu::wizard "$MODE" 'Install Starship prompt' \
         'Change flavor' starship::page 1 \
         Remove starship::remove_page 0
 

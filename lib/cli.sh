@@ -122,7 +122,7 @@ cli::spin() {
         rc=0
         IFS= read -r -t 0.1 line || rc=$?
 
-        # A status above 128 is a timeout. Anything else is the end of the input.
+        # read returns more than 128 on a timeout.
         (( rc > 128 )) || break
 
         printf '\r\033[K  '
@@ -141,7 +141,6 @@ cli::spin() {
     printf '\r\033[K'
 }
 
-# Run a noisy command behind one line. Show its output only if it fails.
 cli::run() {
     local label file log rc=0
 

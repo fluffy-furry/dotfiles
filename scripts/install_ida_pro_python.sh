@@ -20,7 +20,6 @@ ida::usage() {
         '--status' 'list builds'
 }
 
-# Print the idapyswitch inside an IDA folder.
 ida::find_switch() {
     local directory="$1" depth="$2" path
     local -a found=()
@@ -107,7 +106,6 @@ ida::is_complete() {
     [[ -x "$prefix/bin/python${version%.*}" ]] && ida::library "$prefix" "$version" >/dev/null
 }
 
-# List finished builds in BUILDS, and the ones this script made in OWN_BUILDS.
 ida::scan() {
     local prefix version
 
@@ -144,7 +142,6 @@ ida::status() {
     done
 }
 
-# Print stable versions, newest first.
 ida::list_versions() {
     "$PYENV" install --list | awk '$1 ~ /^[0-9]+\.[0-9]+\.[0-9]+$/ { print $1 }' | sort -rV
 }
@@ -170,7 +167,6 @@ ida::folder_page() {
     IDA_DIR="$MENU_VALUE"
 }
 
-# Offer the latest patch release of the five newest Python 3 versions.
 ida::version_page() {
     local version MENU_NOTE
     local -a versions=() MENU_DETAILS=()
@@ -205,7 +201,7 @@ ida::confirm_page() {
         MENU_ACCEPT=Switch
     fi
 
-    menu::confirm 'Python for IDA Pro' "$action" "$PREFIX" IDA "${IDA_SWITCH%/*}"
+    menu::confirm 'Install Python for IDA Pro' "$action" "$PREFIX" IDA "${IDA_SWITCH%/*}"
 }
 
 ida::page() {
@@ -395,7 +391,7 @@ main() {
         fi
     fi
 
-    menu::wizard "$MODE" 'Python for IDA Pro' \
+    menu::wizard "$MODE" 'Install Python for IDA Pro' \
         'Build or switch' ida::page 0 \
         Remove ida::remove_page 1
 

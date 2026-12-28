@@ -568,7 +568,7 @@ tpm::confirm_page() {
         label=''
     done
 
-    menu::confirm 'TPM disk unlock' "${fields[@]}" Backup /root
+    menu::confirm 'Set up TPM disk unlock' "${fields[@]}" Backup /root
 }
 
 tpm::page() {

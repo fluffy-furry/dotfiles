@@ -3,7 +3,6 @@
 # Installed files per "scope:id".
 declare -A FONT_COUNTS=()
 
-# Set FONT_FILES to the installed files of one family in the current scope.
 fonts::find_installed() {
     local id="$1" file
     local directory="$INSTALL_ROOT/${FONT_DESTINATION[$id]}"

@@ -53,7 +53,6 @@ menu::read_escape() {
     esac
 }
 
-# Set MENU_KEY to a key name, or to "tick" when nothing was pressed.
 menu::read_key() {
     local character='' rc=0
 
@@ -85,7 +84,6 @@ menu::read_key() {
 menu::ticker_row() {
     local text="$MENU_TICKER" length=${#MENU_TICKER} width=$((SCREEN_INNER - 4))
 
-    # Repeat the text so that any offset still fills the line.
     while (( ${#text} < width + length )); do
         text+="$MENU_TICKER"
     done
@@ -94,7 +92,6 @@ menu::ticker_row() {
     MENU_TICKER_OFFSET=$(( (MENU_TICKER_OFFSET + 1) % length ))
 }
 
-# Wait for a key or a resize. Only the main menu moves in between.
 menu::wait() {
     local mode="$1"
 
@@ -193,7 +190,6 @@ menu::draw_page() {
         fi
     done
 
-    # Leave room for the pointers and the spaces around the text.
     limit=$((SCREEN_INNER - 7))
 
     if (( width > limit )); then
@@ -201,6 +197,14 @@ menu::draw_page() {
     fi
 
     for index in "${!items[@]}"; do
+        if [[ "$mode" == home && -n "${MENU_GROUPS[index]:-}" ]]; then
+            if (( index > 0 )); then
+                screen::add
+            fi
+
+            screen::add '1;33' "  ${MENU_GROUPS[index]}"
+        fi
+
         menu::add_item "$mode" "$index" "${items[index]}" "$width"
     done
 
@@ -344,9 +348,18 @@ menu::draw_input() {
     screen::draw "$title" "$SCREEN_ROW" "Enter next   Esc back   Ctrl+U clear"
 }
 
-# Keep typed values literal, including spaces and shell punctuation.
+menu::check_folder() {
+    # The field does not expand a leading tilde the way a shell would.
+    [[ -d "${MENU_VALUE/#\~\//$HOME/}" ]]
+}
+
 menu::ask_folder() {
-    local title="$1" placeholder="$2" warning='' before after
+    menu::ask "$1" "$2" "$3" menu::check_folder 'No such folder'
+}
+
+# CHECK is a function that returns 0 when MENU_VALUE is acceptable.
+menu::ask() {
+    local title="$1" placeholder="$2" check="$4" problem="$5" warning='' before after
     MENU_VALUE="$3"
 
     local cursor=${#MENU_VALUE}
@@ -389,9 +402,8 @@ menu::ask_folder() {
             ;;
 
             enter)
-                # The field does not expand a leading tilde the way a shell would.
-                if [[ ! -d "${MENU_VALUE/#\~\//$HOME/}" ]]; then
-                    warning='No such folder'
+                if ! "$check"; then
+                    warning="$problem"
                     continue
                 fi
 
@@ -420,7 +432,6 @@ menu::ask_folder() {
     done
 }
 
-# Add a labeled value, wrapped under itself when it is too long.
 menu::add_field() {
     local label value="$2" width
 
@@ -466,7 +477,7 @@ menu::draw_confirm() {
     screen::draw "$title" "$SCREEN_ROW" "Left/Right pick   Enter confirm   Esc $MENU_BACK_LABEL"
 }
 
-# List what will change, then ask. Removals and MENU_CAREFUL pages start on Cancel.
+# Removals and MENU_CAREFUL pages start on Cancel.
 menu::confirm() {
     local title="$1" accept="${MENU_ACCEPT:-Install}" accept_style='1;7;32'
     local accepted=true scroll=0
@@ -540,7 +551,6 @@ menu::confirm() {
     done
 }
 
-# Walk through the numbered pages of one operation. Esc goes back a page.
 menu::walk() {
     local render="$1" step=0
     local -a MENU_CHECKED=() MENU_FOCUS=()
@@ -616,7 +626,7 @@ menu::wizard() {
     menu::finish
 }
 
-# Return only after approval. The launcher reads the other outcomes as exit codes.
+# Returns only after approval. The launcher reads exit codes 21 and 22.
 menu::finish() {
     if [[ "$MENU_ACTION" == apply ]]; then
         screen::close

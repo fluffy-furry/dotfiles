@@ -51,7 +51,7 @@ ida::page() {
     local -a FIELDS=()
 
     if (( step == 0 )); then
-        menu::page select 'IDA Pro 9.0 libraries' "$MENU_INDEX" 'Libraries only' 'Libraries + ~/idapro-9.0 in PATH'
+        menu::page select 'Fix IDA Pro 9.0 libraries' "$MENU_INDEX" 'Libraries only' 'Libraries + ~/idapro-9.0 in PATH'
         ADD_PATH=false
 
         if (( MENU_INDEX == 1 )); then
@@ -67,7 +67,7 @@ ida::page() {
         profile::add_fields Edit absent
     fi
 
-    menu::confirm 'IDA Pro 9.0 libraries' "${FIELDS[@]}"
+    menu::confirm 'Fix IDA Pro 9.0 libraries' "${FIELDS[@]}"
 }
 
 main() {
@@ -116,7 +116,7 @@ main() {
         return
     fi
 
-    menu::wizard "$MODE" 'IDA Pro 9.0 libraries' \
+    menu::wizard "$MODE" 'Fix IDA Pro 9.0 libraries' \
         Install ida::page 1 \
         "$REMOVE_TITLE" profile::remove_page 0
 

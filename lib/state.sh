@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 
-# Remember which files these scripts created, so removal leaves your own files alone.
+# Removal leaves files alone if these scripts did not create them.
 
 STATE_BASE="${XDG_STATE_HOME:-}"
 
@@ -30,7 +30,6 @@ state::forget() {
     rm -f -- "${STATE_DIR:?}/${name:?}"
 }
 
-# True while the file still has the contents it was created with.
 state::created() {
     local name="$1" file="$2" saved
 

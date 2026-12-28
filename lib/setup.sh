@@ -8,7 +8,6 @@ source "$LIB_DIR/packages.sh"
 OPERATION=install
 CAN_REMOVE=false
 
-# The launcher passes this.
 if [[ "${1:-}" == --from-menu ]]; then
     UI_EMBEDDED=true
 
