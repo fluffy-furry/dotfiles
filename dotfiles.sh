@@ -24,7 +24,7 @@ launcher::register() {
 
 launcher::group Shell
 launcher::register configure_zsh 'Set up Zsh'
-launcher::register install_starship 'Install Starship prompt'
+launcher::register install_starship 'Install Starship'
 launcher::register install_fonts 'Install fonts'
 
 launcher::group Development
