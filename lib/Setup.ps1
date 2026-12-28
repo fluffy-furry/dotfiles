@@ -8,6 +8,7 @@ Set-StrictMode -Off
 . (Join-Path $PSScriptRoot 'Menu.ps1')
 . (Join-Path $PSScriptRoot 'Json.ps1')
 . (Join-Path $PSScriptRoot 'State.ps1')
+. (Join-Path $PSScriptRoot 'Packages.ps1')
 
 # Source files stay ASCII, because Windows PowerShell misreads UTF-8 without a byte order mark.
 $script:Flavors = [ordered]@{

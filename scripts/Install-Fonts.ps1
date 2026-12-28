@@ -25,10 +25,10 @@ function Show-Usage {
     Write-Usage '.\scripts\Install-Fonts.ps1 [options]' 'Install or remove Nerd Fonts for the current user.' ([ordered]@{
         '-Font IDS' = 'font IDs separated by commas, or "all"'
         '-TerminalFont ID' = 'use one of them in Windows Terminal'
-        '-SettingsPath FILE' = 'edit this settings.json instead of the default ones'
+        '-SettingsPath FILE' = 'edit this settings.json'
         '-Remove' = 'remove the named fonts'
-        '-Yes' = 'do not ask'
-        '-Status' = 'check installed fonts'
+        '-Yes' = 'skip the prompts'
+        '-Status' = 'show the current setup'
         '-List' = 'show font IDs'
     })
 }
@@ -164,12 +164,8 @@ function Install-Fonts {
     $unpacker = Find-Unpacker
 
     if (-not $unpacker) {
-        Install-WinGetPackage '7-Zip' '7zip.7zip'
+        $null = Install-Program SevenZip
         $unpacker = Find-Unpacker
-    }
-
-    if (-not $unpacker) {
-        throw 'Could not find 7-Zip after installing it.'
     }
 
     $work = Join-Path ([IO.Path]::GetTempPath()) "dotfiles-$([guid]::NewGuid())"

@@ -134,6 +134,80 @@ function Write-LogTail {
     $lines | Select-Object -Last 12 | ForEach-Object { Write-Line "    $($_.Trim())" }
 }
 
+# Quote arguments by the rules that Windows programs use to split them again.
+function Join-Arguments {
+    param([string[]]$Arguments)
+
+    $quoted = foreach ($argument in $Arguments) {
+        if ($argument -and $argument -notmatch '[\s"]') {
+            $argument
+        } else {
+            $escaped = $argument -replace '(\\*)"', '$1$1\"' -replace '(\\+)$', '$1$1'
+            "`"$escaped`""
+        }
+    }
+
+    return $quoted -join ' '
+}
+
+# Run a program without showing anything. Returns nothing if it takes too long.
+function Read-Program {
+    param([string]$Path, [string[]]$Arguments, [int]$Seconds = 15)
+
+    $start = [Diagnostics.ProcessStartInfo]::new($Path, (Join-Arguments $Arguments))
+    $start.UseShellExecute = $false
+    $start.CreateNoWindow = $true
+    $start.RedirectStandardOutput = $true
+    $start.RedirectStandardError = $true
+    $start.StandardOutputEncoding = [Text.UTF8Encoding]::new($false)
+
+    $process = [Diagnostics.Process]::Start($start)
+
+    try {
+        $output = $process.StandardOutput.ReadToEndAsync()
+        $errors = $process.StandardError.ReadToEndAsync()
+
+        if (-not $process.WaitForExit(1000 * $Seconds)) {
+            $process.Kill()
+
+            return
+        }
+
+        if ($output.Wait(2000) -and $errors.Wait(2000)) {
+            return @{ Code = $process.ExitCode; Text = $output.Result; Error = $errors.Result.Trim() }
+        }
+    } finally {
+        $process.Dispose()
+    }
+}
+
+# Run a few commands as administrator. Windows asks for permission first.
+function Invoke-Elevated {
+    param([string]$Name, [string]$Command)
+
+    $script = "`$ErrorActionPreference = 'Stop'; try { $Command } catch { exit 1 }"
+    $encoded = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($script))
+    $shell = Join-Path $env:WINDIR 'System32/WindowsPowerShell/v1.0/powershell.exe'
+    $arguments = '-NoLogo', '-NoProfile', '-NonInteractive', '-EncodedCommand', $encoded
+
+    try {
+        $process = Start-Process -FilePath $shell -ArgumentList $arguments -Verb RunAs -WindowStyle Hidden -PassThru
+        $null = $process.Handle
+    } catch {
+        throw "$Name needs admin permission."
+    }
+
+    Wait-Program $Name $process
+
+    if ($process.ExitCode -ne 0) {
+        Write-Step $Name 'failed'
+
+        throw "$Name failed."
+    }
+
+    Write-Step $Name
+}
+
 # Run a noisy program behind one line. Show its output only if it fails.
 function Invoke-Program {
     param(
@@ -144,15 +218,12 @@ function Invoke-Program {
         [switch]$Silent
     )
 
-    # Start-Process joins the arguments without quoting them.
-    $quoted = $Arguments | ForEach-Object { if ($_ -match '\s') { "`"$_`"" } else { $_ } }
-
     $output = [IO.Path]::GetTempFileName()
     $errors = [IO.Path]::GetTempFileName()
     $process = $null
 
     try {
-        $process = Start-Process -FilePath $Path -ArgumentList $quoted -NoNewWindow -PassThru `
+        $process = Start-Process -FilePath $Path -ArgumentList (Join-Arguments $Arguments) -NoNewWindow -PassThru `
             -RedirectStandardOutput $output -RedirectStandardError $errors
 
         # Windows PowerShell only keeps the exit code if the handle was opened in time.

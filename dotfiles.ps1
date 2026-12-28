@@ -12,11 +12,13 @@ $Menu = $null
 . (Join-Path $PSScriptRoot 'lib/Setup.ps1')
 
 $tools = @(
-    @{ Script = 'Install-PowerShell7'; Title = 'PowerShell 7' }
-    @{ Script = 'Install-CatppuccinWindowsTerminal'; Title = 'Windows Terminal colors' }
-    @{ Script = 'Install-Fonts'; Title = 'Fonts' }
-    @{ Script = 'Install-Starship'; Title = 'Starship' }
-    @{ Script = 'Install-OhMyPosh'; Title = 'Oh My Posh' }
+    @{ Script = 'Install-PowerShell7'; Title = 'Install PowerShell 7'; Group = 'Shell' }
+    @{ Script = 'Install-CatppuccinWindowsTerminal'; Title = 'Set up Windows Terminal colors' }
+    @{ Script = 'Install-Fonts'; Title = 'Install fonts' }
+    @{ Script = 'Install-Starship'; Title = 'Install Starship' }
+    @{ Script = 'Install-OhMyPosh'; Title = 'Install Oh My Posh' }
+    @{ Script = 'Configure-Git'; Title = 'Set up Git'; Group = 'Development' }
+    @{ Script = 'Install-Chocolatey'; Title = 'Install Chocolatey'; Group = 'System' }
 )
 
 foreach ($tool in $tools) {
@@ -25,14 +27,14 @@ foreach ($tool in $tools) {
 
 function Show-Usage {
     Write-Usage '.\dotfiles.ps1 [options]' 'Set up a Windows machine.' ([ordered]@{
-        '-Status' = 'check what is installed'
+        '-Status' = 'show what is installed'
         '-List' = 'show the scripts behind the menu'
     })
 }
 
 function Show-Scripts {
     foreach ($tool in $tools) {
-        '{0,-24} {1}' -f $tool.Title, $tool.Path
+        '{0,-30} {1}' -f $tool.Title, $tool.Path
     }
 }
 
@@ -76,6 +78,11 @@ function New-HomePage {
     }
 
     $page = New-Page Home '' $choices $details
+
+    for ($i = 0; $i -lt $tools.Count; $i++) {
+        $page.Items[$i].Group = $tools[$i].Group
+    }
+
     $page.Hints = 'ENTER OPEN   Q QUIT'
 
     return $page

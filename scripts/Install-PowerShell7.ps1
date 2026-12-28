@@ -15,7 +15,6 @@ $ErrorActionPreference = 'Stop'
 
 . (Join-Path $PSScriptRoot '../lib/Setup.ps1')
 . (Join-Path $PSScriptRoot '../lib/Settings.ps1')
-. (Join-Path $PSScriptRoot '../lib/Packages.ps1')
 
 $options = $PSBoundParameters
 $profileId = '{d92cc4ba-b07c-4905-9fde-62ecec492131}'
@@ -27,9 +26,9 @@ function Show-Usage {
         '-SkipInstall' = 'only change the default shell'
         '-SettingsPath FILE' = 'edit this Windows Terminal settings.json'
         '-VSCodeSettingsPath FILE' = 'edit this VS Code settings.json'
-        '-Remove' = 'put the old default shell back and keep PowerShell 7'
-        '-Yes' = 'do not ask'
-        '-Status' = 'check the current setup'
+        '-Remove' = 'restore the old default shell'
+        '-Yes' = 'skip the prompts'
+        '-Status' = 'show the current setup'
     })
 }
 
@@ -109,7 +108,7 @@ function Show-Status {
         'Installed'
     }
 
-    "  $program"
+    "  $($program.Path)"
 
     foreach ($settings in $defaults) {
         "  $($settings.Path)"
@@ -119,14 +118,14 @@ function Show-Status {
 function Get-InstallFields {
     if (-not $SkipInstall) {
         $label = if ($program) { 'Update' } else { 'Install' }
-        New-Field $label 'PowerShell 7, asks for admin'
+        New-Field $label 'PowerShell 7'
     }
 
     foreach ($settings in $terminals + $editors) {
         New-Field 'Default in' $settings.Name
     }
 
-    if ($program -and (Test-ProfileBlocked $program)) {
+    if ($program -and (Test-ProfileBlocked $program.Path)) {
         New-Field Allow 'PowerShell 7 scripts'
     }
 }
@@ -171,14 +170,14 @@ function Set-EditorDefault {
 
 function Install-PowerShell7 {
     if (-not $SkipInstall) {
-        Install-WinGetPackage 'PowerShell 7' 'Microsoft.PowerShell'
+        $program = Install-Program PowerShell7
     }
 
-    $path = Find-PowerShell7
-
-    if (-not $path) {
-        throw 'Could not find PowerShell 7. Try again in a new window.'
+    if (-not $program) {
+        throw 'PowerShell 7 is not installed.'
     }
+
+    $path = $program.Path
 
     if (Test-ProfileBlocked $path) {
         Enable-Profile 'PowerShell 7' $path
@@ -223,7 +222,7 @@ if ($Help) {
 }
 
 Invoke-Setup {
-    $program = Find-PowerShell7
+    $program = Find-Program PowerShell7
 
     $terminals = @(
         if ($SettingsPath -or -not $VSCodeSettingsPath) {

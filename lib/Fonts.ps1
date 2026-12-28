@@ -86,13 +86,10 @@ function Find-Unpacker {
         return @{ Tool = 'tar'; Path = $tar }
     }
 
-    foreach ($path in @(
-        "$env:ProgramFiles\7-Zip\7z.exe"
-        (Get-Command 7z.exe -CommandType Application -ErrorAction SilentlyContinue).Source
-    )) {
-        if ($path -and [IO.File]::Exists($path)) {
-            return @{ Tool = '7-Zip'; Path = $path }
-        }
+    $sevenZip = Find-Program SevenZip
+
+    if ($sevenZip) {
+        return @{ Tool = '7-Zip'; Path = $sevenZip.Path }
     }
 }
 

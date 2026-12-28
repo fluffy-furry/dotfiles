@@ -1,27 +1,20 @@
 # The line in a PowerShell profile that loads Starship or Oh My Posh.
 
-. (Join-Path $PSScriptRoot 'Packages.ps1')
-
 # Only match a loader that has a line to itself, in any of its common spellings.
 $script:LoaderPatterns = @{
     Starship = '(?:Invoke-Expression|iex)\s*\(\s*{0}\s+init\s+powershell\b[^\r\n]*\)'
     OhMyPosh = '{0}\s+init\s+(?:pwsh|powershell)\b[^\r\n]*\|\s*(?:Invoke-Expression|iex)'
 }
 
-$script:LoaderPrograms = @{
-    Starship = 'starship'
-    OhMyPosh = 'oh-my-posh'
-}
-
 # PowerShell 7 comes first, then the one that ships with Windows.
 function Get-Shells {
     $documents = [Environment]::GetFolderPath('MyDocuments')
-    $pwsh = Find-PowerShell7
+    $pwsh = Find-Program PowerShell7
 
     if ($pwsh) {
         @{
             Name = 'PowerShell 7'
-            Path = $pwsh
+            Path = $pwsh.Path
             Profile = Join-Path $documents 'PowerShell/Microsoft.PowerShell_profile.ps1'
         }
     }
@@ -38,7 +31,7 @@ function Find-Loader {
     param([string]$Text)
 
     $loaders = foreach ($owner in $LoaderPatterns.Keys) {
-        $name = $LoaderPrograms[$owner]
+        $name = $Programs[$owner].Command
         $program = "(?:&?\s*$name(?:\.exe)?|&\s*(?:'[^\r\n]*?$name(?:\.exe)?'|`"[^\r\n]*?$name(?:\.exe)?`"))"
         $pattern = '(?im)^' + $LoaderPatterns[$owner].Replace('{0}', $program) + '(?=[ \t]*\r?$)'
 
@@ -54,7 +47,7 @@ function Find-Loader {
 function Test-LoaderMention {
     param([string]$Text, [string]$Owner)
 
-    return $Text -match "(?im)^[^#\r\n]*$($LoaderPrograms[$Owner])(?:\.exe)?['`"]?\s+init\s"
+    return $Text -match "(?im)^[^#\r\n]*$($Programs[$Owner].Command)(?:\.exe)?['`"]?\s+init\s"
 }
 
 function Get-ProfileState {
@@ -79,7 +72,7 @@ function Get-ProfileState {
 
 # Everything the prompt scripts share: the program, the profiles, and the one to edit.
 function Get-PromptSetup {
-    param([string]$Owner, [string]$Program, [bool]$Legacy)
+    param([string]$Owner, [bool]$Legacy)
 
     $profiles = @(Get-Shells | ForEach-Object { Get-ProfileState $_ $Owner })
     $target = $profiles[0]
@@ -89,7 +82,7 @@ function Get-PromptSetup {
     }
 
     return @{
-        Program = Find-Program $Program
+        Program = Find-Program $Owner
         Profiles = $profiles
         Target = $target
     }

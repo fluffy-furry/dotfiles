@@ -13,7 +13,8 @@ function New-Page {
         [string]$Title,
         [Collections.IDictionary]$Choices,
         [hashtable]$Details = @{},
-        [switch]$Multiple
+        [switch]$Multiple,
+        [switch]$Exact
     )
 
     $items = foreach ($key in $Choices.Keys) {
@@ -25,13 +26,16 @@ function New-Page {
         Title = $Title
         Items = @($items)
         Multiple = [bool]$Multiple
+
+        # Names and email addresses keep their case.
+        Exact = [bool]$Exact
     }
 }
 
 function New-Field {
-    param([string]$Label, [string]$Value)
+    param([string]$Label, [string]$Value, [switch]$Exact)
 
-    return @{ Label = $Label; Value = $Value }
+    return @{ Label = $Label; Value = $Value; Exact = [bool]$Exact }
 }
 
 function Clear-Keys {
@@ -92,13 +96,23 @@ function Wait-Key {
     return Read-Key
 }
 
-function Format-Item {
-    param($Item, [bool]$Selected, [bool]$Multiple, [bool]$Checked, [int]$Width)
+function Format-Case {
+    param([string]$Text, [bool]$Exact)
 
-    $title = $Item.Title.ToUpperInvariant()
+    if ($Exact) {
+        return $Text
+    }
+
+    return $Text.ToUpperInvariant()
+}
+
+function Format-Item {
+    param($Item, [bool]$Selected, [hashtable]$Page, [bool]$Checked, [int]$Width)
+
+    $title = Format-Case $Item.Title $Page.Exact
     $pointer = if ($Selected) { ' > ' } else { '   ' }
 
-    if ($Multiple) {
+    if ($Page.Multiple) {
         $mark = if ($Checked) { '[X] ' } else { '[ ] ' }
         $label = "$pointer$mark$title"
     } elseif ($Selected) {
@@ -119,20 +133,33 @@ function Show-List {
 
     $width = [Math]::Min($LineWidth, [Console]::WindowWidth - 4)
 
-    $body = for ($i = 0; $i -lt $Page.Items.Count; $i++) {
+    $body = [Collections.Generic.List[string]]::new()
+    $focus = 0
+
+    for ($i = 0; $i -lt $Page.Items.Count; $i++) {
         $item = $Page.Items[$i]
-        Format-Item $item ($i -eq $State.Index) $Page.Multiple ($item.Name -in $State.Checked) $width
+
+        if ($item.Group) {
+            $body.Add($item.Group.ToUpperInvariant())
+        }
+
+        if ($i -eq $State.Index) {
+            $focus = $body.Count
+        }
+
+        $body.Add((Format-Item $item ($i -eq $State.Index) $Page ($item.Name -in $State.Checked) $width))
     }
 
     Show-Screen @{
         Title = $Page.Title
         Note = $Page.Note
         Body = $body
-        Focus = $State.Index
+        Focus = $focus
         Hints = $Hints
     }
 }
 
+# Checklists show a count. Other lists already mark the selected line.
 function Get-ListPrompt {
     param([hashtable]$Page, [hashtable]$State)
 
@@ -143,8 +170,6 @@ function Get-ListPrompt {
     if ($Page.Multiple) {
         return "> $($State.Checked.Count) CHECKED"
     }
-
-    return "> $($Page.Items[$State.Index].Title)".ToUpperInvariant()
 }
 
 function Get-ListHints {
@@ -164,7 +189,7 @@ function Get-ListHints {
             "S $($Page.Switch.Label)".ToUpperInvariant()
         }
 
-        'ENTER NEXT'
+        if ($Page.Next) { "ENTER $($Page.Next)".ToUpperInvariant() } else { 'ENTER NEXT' }
         "ESC $Back"
     )
 
@@ -234,6 +259,70 @@ function Read-List {
     }
 }
 
+# Let the user type a value. Page.Ask holds a Check for it and the Problem to show if that fails.
+function Read-Answer {
+    param([hashtable]$Page, [hashtable]$State)
+
+    $text = [string]$State.Text
+    $problem = ''
+    $cursor = [string][char]0x2588
+
+    while ($true) {
+        $columns = [Console]::WindowWidth
+        $rows = [Console]::WindowHeight
+        $room = [Math]::Max(1, [Math]::Min($LineWidth, $columns - 4) - 3)
+        $shown = $text.Substring([Math]::Max(0, $text.Length - $room))
+
+        Show-Screen @{
+            Title = $Page.Title
+            Body = @($problem.ToUpperInvariant())
+            Focus = -1
+            Scroll = 0
+            Prompt = Format-Color Bright "> $shown$cursor"
+            Hints = 'ENTER NEXT   ESC BACK'
+        }
+
+        while (-not [Console]::KeyAvailable -and
+            $columns -eq [Console]::WindowWidth -and $rows -eq [Console]::WindowHeight) {
+            Start-Sleep -Milliseconds 25
+        }
+
+        if (-not [Console]::KeyAvailable) {
+            continue
+        }
+
+        $key = [Console]::ReadKey($true)
+
+        # AltGr arrives as Control and Alt together, and types an @ on many keyboards.
+        $control = $key.Modifiers -band [ConsoleModifiers]::Control -and
+            -not ($key.Modifiers -band [ConsoleModifiers]::Alt)
+
+        if ($control) {
+            if ($key.Key -in 'C', 'D') {
+                return 'quit'
+            }
+        } elseif ($key.Key -eq 'Escape') {
+            return 'back'
+        } elseif ($key.Key -eq 'Backspace') {
+            $text = $text.Substring(0, [Math]::Max(0, $text.Length - 1))
+            $problem = ''
+        } elseif ($key.Key -eq 'Enter') {
+            $text = $text.Trim()
+
+            if (& $Page.Ask.Check $text) {
+                $State.Text = $text
+
+                return 'next'
+            }
+
+            $problem = $Page.Ask.Problem
+        } elseif (-not [char]::IsControl($key.KeyChar)) {
+            $text += $key.KeyChar
+            $problem = ''
+        }
+    }
+}
+
 # Turn fields into dotted lines. Repeated labels are left out, and long values wrap.
 function Format-Fields {
     param([object[]]$Fields, [int]$Width)
@@ -250,7 +339,7 @@ function Format-Fields {
         }
 
         $previous = $field.Label
-        $value = (Format-Home $field.Value).ToUpperInvariant()
+        $value = Format-Case (Format-Home $field.Value) $field.Exact
 
         while ($value.Length -gt $valueWidth) {
             # Break after a folder or a space if there is one.
@@ -331,7 +420,9 @@ function Format-Buttons {
 #   CanRemove      offer removal first
 #   Pages          functions that take the answers and return a page, or nothing to skip it
 #   Review         function that takes the answers and returns the fields to confirm
-#   RemovePages    the same two for removal
+#   Accept         label of the button on the last page, "Install" by default
+#   Direct         install right after the last page, without Review
+#   RemovePages    Pages and Review for removal
 #   RemoveReview
 #   Mode           "menu" shows every page, "review" only the last one, and "yes" none
 #   Operation      "install" or "remove"
@@ -356,6 +447,11 @@ function Invoke-Wizard {
         $pages = @(Get-WizardPages $Plan $askOperation | Where-Object { $_ })
 
         if ($step -eq $pages.Count) {
+            if ($Plan.Direct -and $Plan.Mode -eq 'menu' -and $Plan.Operation -eq 'install') {
+                $action = 'apply'
+                break
+            }
+
             $action = Read-WizardReview $Plan
 
             if ($action -ne 'back' -or $Plan.Mode -eq 'review') {
@@ -384,11 +480,20 @@ function Invoke-Wizard {
         }
 
         if (-not $states[$key]) {
-            $states[$key] = @{ Index = 0; Checked = @() }
+            $states[$key] = @{ Index = [int]$page.Index; Checked = @($page.Checked | Where-Object { $_ }) }
         }
 
         $state = $states[$key]
         $action = Read-List $page $state
+
+        if ($action -eq 'next' -and $page.Ask -and $page.Items[$state.Index].Name -eq '*ask') {
+            $action = Read-Answer $page $state
+
+            # Escape returns to the list instead of the page before it.
+            if ($action -eq 'back') {
+                continue
+            }
+        }
 
         switch ($action) {
             'switch' {
@@ -458,6 +563,8 @@ function Save-WizardAnswer {
     } elseif ($Page.Multiple) {
         # Keep the order of the list, whatever order the boxes were checked in.
         $Plan.Answers[$Page.Name] = @($Page.Items | ForEach-Object { $_.Name } | Where-Object { $_ -in $State.Checked })
+    } elseif ($Page.Ask -and $selected -eq '*ask') {
+        $Plan.Answers[$Page.Name] = $State.Text
     } else {
         $Plan.Answers[$Page.Name] = $selected
     }
@@ -476,5 +583,7 @@ function Read-WizardReview {
 
     $fields = @(& $Plan.Review $Plan.Answers)
 
-    return Read-Confirmation $Plan.Title $fields 'Install' $true $back
+    $accept = if ($Plan.Accept) { $Plan.Accept } else { 'Install' }
+
+    return Read-Confirmation $Plan.Title $fields $accept $true $back
 }

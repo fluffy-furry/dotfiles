@@ -29,10 +29,10 @@ foreach ($name in $Flavors.Keys) {
 function Show-Usage {
     Write-Usage '.\scripts\Install-OhMyPosh.ps1 [options]' 'Set up Oh My Posh in PowerShell.' ([ordered]@{
         '-Flavor NAME' = 'catppuccin (default), frappe, latte, macchiato or mocha'
-        '-WindowsPowerShell' = 'use Windows PowerShell, even if PowerShell 7 is installed'
+        '-WindowsPowerShell' = 'use Windows PowerShell instead of 7'
         '-Remove' = 'remove what this script set up'
-        '-Yes' = 'do not ask'
-        '-Status' = 'check the current setup'
+        '-Yes' = 'skip the prompts'
+        '-Status' = 'show the current setup'
     })
 }
 
@@ -116,12 +116,7 @@ function Install-OhMyPosh {
     param([string]$Name)
 
     if (-not $setup.Program) {
-        Install-WinGetPackage 'Oh My Posh' 'JanDeDobbeleer.OhMyPosh'
-        $setup.Program = Find-Program 'oh-my-posh'
-    }
-
-    if (-not $setup.Program) {
-        throw 'Could not find Oh My Posh after installing it. Try again in a new window.'
+        $setup.Program = Install-Program OhMyPosh
     }
 
     $file = Get-ThemeFile $Name
@@ -160,7 +155,7 @@ if ($Help) {
 }
 
 Invoke-Setup {
-    $setup = Get-PromptSetup OhMyPosh 'oh-my-posh' $WindowsPowerShell
+    $setup = Get-PromptSetup OhMyPosh $WindowsPowerShell
 
     if ($Status) {
         Write-PromptStatus $setup (Get-ProfileTheme)

@@ -23,10 +23,10 @@ function Show-Usage {
     Write-Usage '.\scripts\Install-Starship.ps1 [options]' 'Set up Starship in PowerShell.' ([ordered]@{
         '-Flavor NAME' = 'frappe (default), latte, macchiato or mocha'
         '-KeepConfig' = 'keep your current Starship config'
-        '-WindowsPowerShell' = 'use Windows PowerShell, even if PowerShell 7 is installed'
+        '-WindowsPowerShell' = 'use Windows PowerShell instead of 7'
         '-Remove' = 'remove what this script set up'
-        '-Yes' = 'do not ask'
-        '-Status' = 'check the current setup'
+        '-Yes' = 'skip the prompts'
+        '-Status' = 'show the current setup'
     })
 }
 
@@ -161,12 +161,7 @@ function Install-Starship {
     param([string]$Name)
 
     if (-not $setup.Program) {
-        Install-WinGetPackage 'Starship' 'Starship.Starship'
-        $setup.Program = Find-Program 'starship'
-    }
-
-    if (-not $setup.Program) {
-        throw 'Could not find Starship after installing it. Try again in a new window.'
+        $setup.Program = Install-Program Starship
     }
 
     if ($Name -ne 'keep') {
@@ -202,7 +197,7 @@ if ($Help) {
 
 Invoke-Setup {
     $config = Get-ConfigPath
-    $setup = Get-PromptSetup Starship 'starship' $WindowsPowerShell
+    $setup = Get-PromptSetup Starship $WindowsPowerShell
 
     if ($Status) {
         Write-PromptStatus $setup (Get-ConfigFlavor)

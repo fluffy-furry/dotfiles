@@ -24,10 +24,10 @@ function Show-Usage {
     Write-Usage '.\scripts\Install-CatppuccinWindowsTerminal.ps1 [options]' 'Use Catppuccin colors in Windows Terminal.' ([ordered]@{
         '-Flavor NAME' = 'frappe (default), latte, macchiato or mocha'
         '-Flavor all' = 'add all four and keep the current colors'
-        '-SettingsPath FILE' = 'edit this settings.json instead of the default ones'
+        '-SettingsPath FILE' = 'edit this settings.json'
         '-Remove' = 'remove what this script set up'
-        '-Yes' = 'do not ask'
-        '-Status' = 'check the current colors'
+        '-Yes' = 'skip the prompts'
+        '-Status' = 'show the current setup'
     })
 }
 
